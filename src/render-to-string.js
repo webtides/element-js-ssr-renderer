@@ -1,4 +1,4 @@
-import { parse, NodeType } from "node-html-parser";
+import { parse, NodeType, TextNode } from "node-html-parser";
 import {
   dashToCamel,
   parseAttribute,
@@ -15,6 +15,19 @@ import {
   styleLinkImport,
   styleLinkUrl,
 } from "./style-links.js";
+import {
+  findRegions,
+  mayHaveCustomElements,
+  scanDocument,
+} from "./scan-document.js";
+import {
+  classRecord,
+  detach,
+  normalizeCache,
+  readCache,
+  setMaximumCacheSize,
+  writeCache,
+} from "./render-cache.js";
 
 const PARSE_OPTIONS = { comment: true };
 
@@ -51,14 +64,23 @@ function coerceAttribute(raw, fallback) {
  *
  * The children/query surface hands out node-html-parser nodes — a close but not identical Element
  * API, sufficient for the read-only introspection templates do.
+ *
+ * This surface is the only way a component reaches the children of its element on the server, so
+ * it is also where the render cache (T-037) learns whether a render read them: every read of the
+ * children sets `access.children`. The attributes are part of every cache key and need no note.
  * @param {HTMLElement} instance
  * @param {import('node-html-parser').HTMLElement} node
+ * @param {{ children: boolean }} [access]
  */
-function backWithNode(instance, node) {
+function backWithNode(instance, node, access) {
+  const children = () => {
+    if (access) access.children = true;
+    return node.childNodes;
+  };
   const elementChildren = () =>
-    node.childNodes.filter((c) => c.nodeType === NodeType.ELEMENT_NODE);
+    children().filter((c) => c.nodeType === NodeType.ELEMENT_NODE);
   Object.defineProperties(instance, {
-    childNodes: { get: () => node.childNodes, configurable: true },
+    childNodes: { get: children, configurable: true },
     children: { get: () => elementChildren(), configurable: true },
     childElementCount: {
       get: () => elementChildren().length,
@@ -72,11 +94,16 @@ function backWithNode(instance, node) {
       get: () => elementChildren().at(-1) ?? null,
       configurable: true,
     },
-    innerHTML: { get: () => node.innerHTML, configurable: true },
-    textContent: { get: () => node.textContent, configurable: true },
+    innerHTML: { get: () => children() && node.innerHTML, configurable: true },
+    textContent: {
+      get: () => children() && node.textContent,
+      configurable: true,
+    },
   });
-  instance.querySelector = (selector) => node.querySelector(selector);
-  instance.querySelectorAll = (selector) => node.querySelectorAll(selector);
+  instance.querySelector = (selector) =>
+    children() && node.querySelector(selector);
+  instance.querySelectorAll = (selector) =>
+    children() && node.querySelectorAll(selector);
   // node-html-parser returns `undefined` for a missing attribute; the DOM contract is `null`.
   instance.getAttribute = (name) => node.getAttribute(name) ?? null;
   instance.hasAttribute = (name) => node.hasAttribute(name);
@@ -98,7 +125,9 @@ function backWithNode(instance, node) {
  *   `adoptGlobalStyles` override come from a {@link ComponentConfig} (T-021).
  * @param {object} [providedProperties] - properties supplied by the `properties` provider for this
  *   instance (T-009); merged over the element's defaults and under its HTML attributes.
- * @return {{ markup: string, shadow: boolean, styleEntries: {index: number, css: string}[], injectedEntries: {index: number, css: string}[], adoptGlobalStyles: boolean | string | string[], serializedState: object | undefined }}
+ * @param {{ children: boolean }} [access] - set to `children: true` when the render reads the
+ *   children of its element (T-037, see {@link backWithNode})
+ * @return {{ markup: string, shadow: boolean, styleEntries: {index: number, css: string}[], injectedEntries: {index: number, css: string}[], adoptGlobalStyles: boolean | string | string[], ownAdoptGlobalStyles: boolean | string | string[], holdsStore: boolean, serializedState: object | undefined }}
  */
 function renderComponent(
   Constructor,
@@ -107,12 +136,13 @@ function renderComponent(
   node,
   entry,
   providedProperties,
+  access,
 ) {
   const instance = new Constructor();
 
   // Wire the node in before `properties()` runs: in the browser, properties are collected at
   // upgrade time with the authored children and attributes already present.
-  if (node) backWithNode(instance, node);
+  if (node) backWithNode(instance, node, access);
 
   const defaults =
     typeof instance.properties === "function" ? instance.properties() : {};
@@ -162,6 +192,11 @@ function renderComponent(
     // plain components adopt global styles.
     adoptGlobalStyles:
       entry?.adoptGlobalStyles ?? instance._options?.adoptGlobalStyles ?? true,
+    // The instance's option without the override, for the render cache (T-037): the override is
+    // the entry's and is applied again wherever the cached render is used.
+    ownAdoptGlobalStyles: instance._options?.adoptGlobalStyles ?? true,
+    // Only looked for where the answer is used: for a render that may go into the cache.
+    holdsStore: access ? holdsStore(properties) : false,
     serializedState,
   };
 }
@@ -194,6 +229,25 @@ function collectStores(value, stateMap, seen) {
 }
 
 /**
+ * Whether a {@link Store} is among the properties of an instance, at any depth of plain objects
+ * and arrays. A component with a store renders the state the store has right now, which is no
+ * function of its markup, so its render never comes from the cache (T-037).
+ * @param {*} value
+ * @param {Set<object>} [seen] - objects already looked into, so a cycle ends
+ * @return {boolean}
+ */
+function holdsStore(value, seen = new Set()) {
+  if (value instanceof Store) return true;
+  if (!value || typeof value !== "object" || seen.has(value)) return false;
+  seen.add(value);
+  const prototype = Array.isArray(value) ? null : Object.getPrototypeOf(value);
+  if (prototype !== null && prototype !== Object.prototype) return false;
+  for (const item of Array.isArray(value) ? value : Object.values(value))
+    if (holdsStore(item, seen)) return true;
+  return false;
+}
+
+/**
  * JSON replacer mirroring element-js' `serializeState`: a {@link Store} value is emitted as the
  * reference string `Store/<key>` (its actual state lives under that key, via {@link collectStores}).
  * @param {string} _key
@@ -205,18 +259,24 @@ function storeReplacer(_key, value) {
 }
 
 /**
- * Append the merged state map as a single `<script type="ejs/json">` to the document body — the exact
- * shape element-js reads on the client (`initGlobalStateObject` finds it by type, hydration restores
- * each `ejs:key` from it). `<` is escaped to `<` so embedded markup can't close the script early.
+ * The merged state map as a single `<script type="ejs/json">` — the exact shape element-js reads on
+ * the client (`initGlobalStateObject` finds it by type, hydration restores each `ejs:key` from
+ * it). `<` is escaped to `<` so embedded markup can't close the script early.
+ * @param {Object<string, object>} stateMap
+ * @return {string}
+ */
+function stateScript(stateMap) {
+  const json = JSON.stringify(stateMap, storeReplacer).replace(/</g, "\\u003c");
+  return `<script type="ejs/json">${json}</script>`;
+}
+
+/**
+ * Append the state script to the document body, or to the end of an input without one.
  * @param {import('node-html-parser').HTMLElement} root
  * @param {Object<string, object>} stateMap
  */
 function appendStateScript(root, stateMap) {
-  const json = JSON.stringify(stateMap, storeReplacer).replace(/</g, "\\u003c");
-  const script = parse(
-    `<script type="ejs/json">${json}</script>`,
-    PARSE_OPTIONS,
-  ).childNodes[0];
+  const script = parse(stateScript(stateMap), PARSE_OPTIONS).childNodes[0];
   const body = root.querySelector("body") ?? root;
   body.appendChild(script);
 }
@@ -321,21 +381,35 @@ function linkableClassSheets(Constructor) {
 function appendStyleLinkLoader(head, urls) {
   const existing = head.querySelector(`style[${STYLE_LINK_LOADER_ATTRIBUTE}]`);
   const present = existing?.innerHTML ?? "";
-  const lines = [...urls]
-    .map(styleLinkImport)
-    .filter((line) => !present.includes(line))
-    .join("");
+  const lines = styleLinkLines(urls, present);
   if (!lines) return;
   if (existing) {
     existing.textContent = present + lines;
     return;
   }
-  head.appendChild(
-    parse(
-      `<style ${STYLE_LINK_LOADER_ATTRIBUTE}>${lines}</style>`,
-      PARSE_OPTIONS,
-    ).childNodes[0],
-  );
+  head.appendChild(parse(styleLinkLoader(lines), PARSE_OPTIONS).childNodes[0]);
+}
+
+/**
+ * The import lines for the linked sheets that the page does not have yet.
+ * @param {Iterable<string>} urls
+ * @param {string} present - the lines the page already carries
+ * @return {string}
+ */
+function styleLinkLines(urls, present) {
+  return [...urls]
+    .map(styleLinkImport)
+    .filter((line) => !present.includes(line))
+    .join("");
+}
+
+/**
+ * The `<style>` that carries the import lines in the `<head>`.
+ * @param {string} lines
+ * @return {string}
+ */
+function styleLinkLoader(lines) {
+  return `<style ${STYLE_LINK_LOADER_ATTRIBUTE}>${lines}</style>`;
 }
 
 /**
@@ -371,15 +445,67 @@ function collectGlobalStyles(root) {
 }
 
 /**
+ * Thrown inside a render over ranges (T-036) when something turns out to need the whole document
+ * as a tree. Never leaves this module: {@link runTransform} catches it and parses the document.
+ */
+const DOCUMENT_NEEDED = Symbol("element-js-ssr-renderer:document-needed");
+
+/**
+ * Component classes that threw {@link DOCUMENT_NEEDED} once. A page with one of them is parsed as
+ * a whole right away, instead of finding out again on every pass and every request.
+ * @type {WeakSet<CustomElementConstructor>}
+ */
+const DOCUMENT_BOUND = new WeakSet();
+
+/**
+ * One or more compound selectors of a tag name, ids, classes and attributes, separated by commas:
+ * what a selector may consist of to be answered by a source without the document around it.
+ */
+const SELECTOR_OF_SOURCE_ALONE =
+  /^\s*(?:[a-zA-Z][\w-]*|\*)?(?:[.#][\w-]+|\[[^\][]+\])*\s*$/;
+
+/**
+ * Whether an `adoptGlobalStyles` selector asks only about the source itself, not about its place
+ * in the document. Strict on purpose: a selector this does not recognise costs a parse of the
+ * document, never a wrong answer.
+ * @param {string} selector
+ * @return {boolean}
+ */
+function asksAboutSourceAlone(selector) {
+  return (
+    typeof selector === "string" &&
+    selector
+      .split(",")
+      .every(
+        (part) => part.trim() !== "" && SELECTOR_OF_SOURCE_ALONE.test(part),
+      )
+  );
+}
+
+/**
  * Resolve which global stylesheets a shadow component adopts, mirroring element-js'
  * `adoptGlobalStyles` option: `false` → none; `true` → all; a selector / array of selectors → only
  * sources whose node matches. The special `'document'` token (runtime `adoptedStyleSheets`) has no
  * static-HTML representation and is ignored.
+ *
+ * A render that reads only the elements it changes (T-036) has every global source as a node of
+ * its own, without the document around it. A selector that asks about a source alone (its tag, id,
+ * classes, attributes) gives the same answer there; one that asks about where the source sits
+ * (`head > style`) does not. For such a selector this throws {@link DOCUMENT_NEEDED}, and the
+ * render parses the whole document instead.
  * @param {{ node: import('node-html-parser').HTMLElement, html: string }[]} globalStyles
  * @param {boolean | string | string[]} adoptGlobalStyles
+ * @param {TransformContext} [context]
+ * @param {CustomElementConstructor} [Constructor] - the component that adopts, remembered when its
+ *   selector needs the document
  * @return {string[]} stylesheet HTML in document order
  */
-function selectAdoptedStyles(globalStyles, adoptGlobalStyles) {
+function selectAdoptedStyles(
+  globalStyles,
+  adoptGlobalStyles,
+  context,
+  Constructor,
+) {
   if (adoptGlobalStyles === false) return [];
   if (adoptGlobalStyles === true) return globalStyles.map(({ html }) => html);
 
@@ -387,6 +513,14 @@ function selectAdoptedStyles(globalStyles, adoptGlobalStyles) {
     Array.isArray(adoptGlobalStyles) ? adoptGlobalStyles : [adoptGlobalStyles]
   ).filter((selector) => selector !== "document");
   if (selectors.length === 0) return [];
+
+  if (
+    context?.sourcesWithoutDocument &&
+    !selectors.every(asksAboutSourceAlone)
+  ) {
+    if (Constructor) DOCUMENT_BOUND.add(Constructor);
+    throw DOCUMENT_NEEDED;
+  }
 
   return globalStyles
     .filter(({ node }) => selectors.some((selector) => node.matches(selector)))
@@ -405,10 +539,292 @@ function isEmptyTemplate(markup) {
 }
 
 /**
+ * The global styles a shadow root adopts, as the tags that open it. De-duplicated within the
+ * root (a source may match more than one selector); shadow roots are isolated from one another,
+ * so repeats across instances are inherent and stay.
+ * @param {boolean | string | string[]} adoptGlobalStyles
+ * @param {CustomElementConstructor} Constructor
+ * @param {TransformContext} context
+ * @return {string}
+ */
+function adoptedStyleTags(adoptGlobalStyles, Constructor, context) {
+  const seen = new Set();
+  return selectAdoptedStyles(
+    context.globalStyles,
+    adoptGlobalStyles,
+    context,
+    Constructor,
+  )
+    .filter((html) => !seen.has(html) && seen.add(html))
+    .join("");
+}
+
+/**
+ * A shadow component's styles as the tags behind the adopted ones. Injected ComponentConfig
+ * styles come first (more specific than globals, overridable by the component), under the
+ * renderer-owned `TAGNAME-SSR{index}` id-space (T-021), then the component's own. In link mode
+ * (T-032) a style that is the class's own becomes a `<link>` to one shared sheet instead of a
+ * copy of its text; everything else about the root stays as it is.
+ * @param {string} tag
+ * @param {ResolvedEntry} entry
+ * @param {{index: number, css: string}[]} injectedEntries
+ * @param {{index: number, css: string}[]} styleEntries
+ * @param {TransformContext} context
+ * @return {string}
+ */
+function shadowStyleTags(tag, entry, injectedEntries, styleEntries, context) {
+  const idBase = tag.toUpperCase();
+  return context.styleLinks
+    ? linkedStyleTags(
+        injectedEntries,
+        `${idBase}-SSR`,
+        injectedStyleSheets(entry),
+        tag,
+        true,
+        context,
+      ) +
+        linkedStyleTags(
+          styleEntries,
+          idBase,
+          linkableClassSheets(entry.Constructor),
+          tag,
+          false,
+          context,
+        )
+    : ownStyleTags(injectedEntries, `${idBase}-SSR`) +
+        ownStyleTags(styleEntries, idBase);
+}
+
+/**
+ * A light-DOM component's styles as the tags in front of its markup. They have no shadow root, so
+ * they are inlined (id'd like element-js) — but only once per id across the document, since light
+ * styles are global and element-js de-dupes them by id on hydration anyway.
+ * @param {string} tag
+ * @param {{index: number, css: string}[]} injectedEntries
+ * @param {{index: number, css: string}[]} styleEntries
+ * @param {TransformContext} context
+ * @return {string}
+ */
+function lightStyleTags(tag, injectedEntries, styleEntries, context) {
+  const idBase = tag.toUpperCase();
+  return (
+    ownStyleTags(injectedEntries, `${idBase}-SSR`, context.lightStyleIds) +
+    ownStyleTags(styleEntries, idBase, context.lightStyleIds)
+  );
+}
+
+/**
+ * Whether a style's text comes back from the parser as it went in. The render cache (T-037)
+ * writes style tags into the page as text, where a render without it parses them first; the two
+ * agree unless the parser changes the tag: it drops a text of nothing but white space, and it
+ * ends the style at the first `</style>` in its text.
+ * @param {string} css
+ * @return {boolean}
+ */
+function isStableStyle(css) {
+  return /\S/.test(css) && !css.includes("</style>");
+}
+
+/**
+ * Whether the renders of a resolved entry may be cached at all (T-037): not when the component
+ * opted out (`static cache = false`, or `cache: false` on its {@link ComponentConfig}), and not
+ * when one of its injected styles would come out differently as text (see {@link isStableStyle}).
+ * @param {ResolvedEntry} entry
+ * @return {boolean}
+ */
+function isCacheable(entry) {
+  return (entry.cacheable ??=
+    entry.cache !== false &&
+    (entry.injected ?? []).every(({ css }) => isStableStyle(css)));
+}
+
+/**
+ * The cache keys of one element (T-037). What a component generates is a function of its class,
+ * its attributes, the language of the document and whether state is serialized (all in every
+ * key) — and of the children of its element only if the render reads them. So there are two keys:
+ * one without the children, under which a render that did not read them is stored, and one with
+ * them. A card whose template only has a `<slot>` is found under the first, whatever is in it.
+ *
+ * Not in the key, because none of it is in what is stored: the tag name, the entry's injected
+ * styles and `adoptGlobalStyles` override, the global styles of the document, link mode. They are
+ * applied to the cached render each time it is used (see {@link insertCachedRender}).
+ * @param {import('node-html-parser').HTMLElement} child
+ * @param {CustomElementConstructor} Constructor
+ * @param {TransformContext} context
+ * @return {{ record: import("./render-cache.js").ClassRecord, base: string, withChildren: string | undefined }}
+ */
+function cacheKeys(child, Constructor, context) {
+  const record = classRecord(Constructor);
+  const attributes = child.rawAttrs;
+  return {
+    record,
+    // The length in front of the attributes keeps the key with children from being read two
+    // ways (where the attributes end and the children start).
+    base: `${record.id}|${context.cache.prefix}${attributes.length}:${attributes}`,
+    withChildren: undefined,
+  };
+}
+
+/**
+ * Look an element up in the render cache: first under the key without its children, then — only
+ * for a class that has read children before — under the key with them.
+ * @param {ReturnType<typeof cacheKeys>} keys
+ * @param {import('node-html-parser').HTMLElement} child
+ * @return {import("./render-cache.js").CachedRender | undefined}
+ */
+function readCachedRender(keys, child) {
+  const cached = readCache(`a${keys.base}`);
+  if (cached || !keys.record.readsChildren) return cached;
+  keys.withChildren = `c${keys.base}${child.innerHTML}`;
+  return readCache(keys.withChildren);
+}
+
+/**
+ * Store what a component just rendered, and return it in the shape it is stored in — or
+ * `undefined` for a render that must not come from the cache, which then goes the way of a render
+ * without it:
+ *   - one with serialized state: its element gets an `ejs:key` and an entry in the state script,
+ *     which belong to one document;
+ *   - one with a {@link Store} among its properties: it renders the state the store has now;
+ *   - one whose output as text could differ from its output through the parser: a style the
+ *     parser changes (see {@link isStableStyle}), a `</template>` in the markup of a shadow
+ *     component, markup with custom elements that the parser does not read back as it wrote it.
+ *
+ * What is stored is the markup of the template as the parser writes it back, with the custom
+ * elements in it not rendered: those are rendered each time the entry is used, each through the
+ * cache itself. So nothing of a nested element is in an entry — not its state, not its styles,
+ * not whether its tag was resolved yet.
+ * @param {ReturnType<typeof cacheKeys>} keys
+ * @param {import('node-html-parser').HTMLElement} child - with its children as authored
+ * @param {ReturnType<typeof renderComponent>} rendered
+ * @param {{ children: boolean }} access
+ * @return {import("./render-cache.js").CachedRender | undefined}
+ */
+function writeCachedRender(keys, child, rendered, access) {
+  const { markup, shadow, styleEntries, serializedState } = rendered;
+  if (serializedState && Object.keys(serializedState).length > 0)
+    return undefined;
+  if (rendered.holdsStore) return undefined;
+  if (!styleEntries.every(({ css }) => isStableStyle(css))) return undefined;
+
+  /** @type {import("./render-cache.js").CachedRender} */
+  let cached;
+  if (isEmptyTemplate(markup)) {
+    cached = {
+      empty: true,
+      shadow,
+      text: "",
+      scan: undefined,
+      styleEntries: [],
+      adoptGlobalStyles: true,
+    };
+  } else {
+    // In a shadow root the markup is inside of a `<template>`; an end tag of that name in it
+    // would end the root early.
+    if (shadow && markup.includes("</template")) return undefined;
+    const text = detach(parse(markup, PARSE_OPTIONS).toString());
+    if (text === undefined) return undefined;
+    let scan;
+    if (mayHaveCustomElements(text)) {
+      if (parse(text, PARSE_OPTIONS).toString() !== text) return undefined;
+      scan = scanDocument(text);
+    }
+    cached = {
+      empty: false,
+      shadow,
+      text,
+      scan,
+      // The style texts are the component's own strings, shared by its instances: they are held
+      // here, not copied, and do not count into the size of the cache.
+      styleEntries,
+      adoptGlobalStyles: rendered.ownAdoptGlobalStyles,
+    };
+  }
+
+  if (access.children) {
+    keys.record.readsChildren = true;
+    writeCache(keys.withChildren ?? `c${keys.base}${child.innerHTML}`, cached);
+  } else {
+    writeCache(`a${keys.base}`, cached);
+  }
+  return cached;
+}
+
+/**
+ * The text of a cached render with the custom elements in it rendered: the nested ones, each
+ * parsed and rendered on its own and put back into the text (as {@link transformRanges} does for
+ * a document), so the text around them is not parsed again. A text without custom elements is
+ * returned as it is.
+ * @param {import("./render-cache.js").CachedRender} cached
+ * @param {TransformContext} context
+ * @return {string}
+ */
+function renderCachedText({ text, scan }, context) {
+  if (!scan) return text;
+  const found = findRegions(scan, (tag) =>
+    Boolean(context.resolved[tag]?.Constructor),
+  );
+  const fragments = found && parseRegions(text, found.regions);
+  if (!fragments) {
+    // The parser reads an element differently than the scan: the whole text through the parser.
+    const fragment = parse(text, PARSE_OPTIONS);
+    transformNode(fragment, context);
+    return fragment.toString();
+  }
+  return applyEdits(text, renderSteps(found.steps, fragments, context));
+}
+
+/**
+ * Put a cached render into its element, as text (T-037): the shadow template in front of the
+ * slotted children, or the light-DOM markup in place of the children. Everything a cached render
+ * does not hold is worked out here as in a render without the cache, and in the same order: the
+ * adopted global styles, the style tags (inline or linked, the light-DOM ones once per document),
+ * then the elements nested in the markup, then the ones in the slotted children.
+ * @param {import('node-html-parser').HTMLElement} child
+ * @param {string} tag
+ * @param {ResolvedEntry} entry
+ * @param {import("./render-cache.js").CachedRender} cached
+ * @param {TransformContext} context
+ */
+function insertCachedRender(child, tag, entry, cached, context) {
+  const injectedEntries = entry.injected ?? [];
+  if (cached.shadow) {
+    const adopted = adoptedStyleTags(
+      entry.adoptGlobalStyles ?? cached.adoptGlobalStyles,
+      entry.Constructor,
+      context,
+    );
+    const styleTags = shadowStyleTags(
+      tag,
+      entry,
+      injectedEntries,
+      cached.styleEntries,
+      context,
+    );
+    const template = `<template shadowrootmode="open">${adopted}${styleTags}${renderCachedText(cached, context)}</template>`;
+    transformNode(child, context);
+    child.childNodes = [new TextNode(template, child), ...child.childNodes];
+    return;
+  }
+  const styleTags = lightStyleTags(
+    tag,
+    injectedEntries,
+    cached.styleEntries,
+    context,
+  );
+  child.childNodes = [
+    new TextNode(styleTags + renderCachedText(cached, context), child),
+  ];
+}
+
+/**
  * @typedef {Object} TransformContext
  * @property {Object<string, ResolvedEntry>} resolved - tags resolved to their entries so far; the
  *   map this transform pass renders against (grows across the resolution fixpoint).
  * @property {{ node: import('node-html-parser').HTMLElement, html: string }[]} globalStyles
+ * @property {boolean} [sourcesWithoutDocument] - true when the nodes in `globalStyles` were read
+ *   one by one out of the text (T-036) and have no document around them; see
+ *   {@link selectAdoptedStyles}.
  * @property {Set<string>} lightStyleIds - ids of light-DOM `<style>`s already emitted, document-wide
  * @property {(tag: string) => void} [onUnresolved] - called with each custom-element-looking tag
  *   (contains `-`) not yet in `resolved`. The async resolver uses this to discover which tags to
@@ -434,6 +850,9 @@ function isEmptyTemplate(markup) {
  *   link mode applies to this document (T-032); `undefined` renders every style inline.
  * @property {Set<string> | undefined} linkedSheets - the URLs of the sheets this pass linked, in
  *   document order, for the import lines in the `<head>`.
+ * @property {{ prefix: string } | undefined} cache - set when the render cache is on for this
+ *   pass (T-037): `prefix` is the part of every cache key that is the same for the whole pass (the
+ *   language of the document, whether state is serialized).
  */
 
 /**
@@ -489,27 +908,49 @@ function transformNode(node, context) {
         }
       }
 
+      // The render cache (T-037): an element whose class, attributes and (where the render reads
+      // them) children were rendered before is not rendered again. Never with a property
+      // provider — `context.cache` is off then — and never for a component that opted out.
+      const keys =
+        context.cache && isCacheable(entry)
+          ? cacheKeys(child, Constructor, context)
+          : undefined;
+      let cached = keys && readCachedRender(keys, child);
+
       // Per-component error isolation (T-020): a throwing constructor / `properties()` /
       // `template()` / `serializeState()` must not take down the whole-page transform. The failing
       // element is left untouched — like an unresolved tag, its authored markup survives and can
       // still hydrate client-side — and the error is reported per tag (see `onError`).
       let rendered;
-      try {
-        rendered = renderComponent(
-          Constructor,
-          child.attributes ?? {},
-          context.serializeState,
-          child,
-          entry,
-          providedProperties,
-        );
-      } catch (error) {
-        context.onError?.(tag, error);
+      if (!cached) {
+        const access = keys && { children: false };
+        try {
+          rendered = renderComponent(
+            Constructor,
+            child.attributes ?? {},
+            context.serializeState,
+            child,
+            entry,
+            providedProperties,
+            access,
+          );
+        } catch (error) {
+          context.onError?.(tag, error);
+        }
+        if (rendered && keys)
+          cached = writeCachedRender(keys, child, rendered, access);
       }
 
-      // Components with an empty template (behavioral wrappers) fall through untouched, exactly
-      // like a failed render above.
-      if (rendered && !isEmptyTemplate(rendered.markup)) {
+      if (cached) {
+        // From the cache, or just stored in it: the element gets the render as text. One with an
+        // empty template falls through untouched, like below.
+        if (!cached.empty) {
+          insertCachedRender(child, tag, entry, cached, context);
+          continue;
+        }
+      } else if (rendered && !isEmptyTemplate(rendered.markup)) {
+        // Components with an empty template (behavioral wrappers) fall through untouched, exactly
+        // like a failed render above.
         const {
           markup,
           shadow,
@@ -518,7 +959,6 @@ function transformNode(node, context) {
           adoptGlobalStyles,
           serializedState,
         } = rendered;
-        const idBase = tag.toUpperCase();
         // State transport (T-007): give the host a deterministic `ejs:key` and record its
         // server-rendered state so the client restores it on hydration instead of falling back to
         // property defaults. Done for both render paths below (the attribute stays on `child`).
@@ -540,39 +980,18 @@ function transformNode(node, context) {
           // <template shadowrootmode>, while the authored slot content stays in light DOM
           // after it. Adopted global styles come first (matching element-js' order), then the
           // component's own styles; CSS custom properties also inherit through the boundary.
-          // Shadow roots are isolated, so de-dup only *within* this root (a global may match more
-          // than once) — repeats across instances are inherent and stay.
-          const seen = new Set();
-          const adopted = selectAdoptedStyles(
-            context.globalStyles,
+          const adopted = adoptedStyleTags(
             adoptGlobalStyles,
-          )
-            .filter((html) => !seen.has(html) && seen.add(html))
-            .join("");
-          // Injected ComponentConfig styles sit between adopted globals and the component's own
-          // styles (more specific than globals, overridable by the component), under the
-          // renderer-owned `TAGNAME-SSR{index}` id-space (T-021).
-          // In link mode (T-032) a style that is the class's own becomes a `<link>` to one shared
-          // sheet instead of a copy of its text; everything else about the root stays as it is.
-          const styleTags = context.styleLinks
-            ? linkedStyleTags(
-                injectedEntries,
-                `${idBase}-SSR`,
-                injectedStyleSheets(entry),
-                tag,
-                true,
-                context,
-              ) +
-              linkedStyleTags(
-                styleEntries,
-                idBase,
-                linkableClassSheets(Constructor),
-                tag,
-                false,
-                context,
-              )
-            : ownStyleTags(injectedEntries, `${idBase}-SSR`) +
-              ownStyleTags(styleEntries, idBase);
+            Constructor,
+            context,
+          );
+          const styleTags = shadowStyleTags(
+            tag,
+            entry,
+            injectedEntries,
+            styleEntries,
+            context,
+          );
           const shadowFragment = parse(
             `<template shadowrootmode="open">${adopted}${styleTags}${markup}</template>`,
             PARSE_OPTIONS,
@@ -591,15 +1010,12 @@ function transformNode(node, context) {
 
         // Light DOM: replace children with the rendered template. The <!--template-part-->
         // markers it carries make the client hydrate (update in place) instead of re-rendering.
-        // The component's own styles have no shadow root, so inline them (id'd like element-js)
-        // ahead of the markup — but only once per id across the document, since light styles are
-        // global and element-js de-dupes them by id on hydration anyway.
-        const styleTags =
-          ownStyleTags(
-            injectedEntries,
-            `${idBase}-SSR`,
-            context.lightStyleIds,
-          ) + ownStyleTags(styleEntries, idBase, context.lightStyleIds);
+        const styleTags = lightStyleTags(
+          tag,
+          injectedEntries,
+          styleEntries,
+          context,
+        );
         const fragment = parse(styleTags + markup, PARSE_OPTIONS);
         transformNode(fragment, context);
         for (const fragmentChild of fragment.childNodes)
@@ -846,7 +1262,8 @@ function shimDocumentElement() {
  * leaves the current value alone (pre-set it before rendering to define your own default);
  * `renderToString` restores the previous value after the render. Only the shim's own document is
  * ever touched — a real DOM (browser, happy-dom, jsdom) stays foreign.
- * @param {import('node-html-parser').HTMLElement} root - the parsed input document
+ * @param {import('node-html-parser').HTMLElement} root - the parsed input document, or its
+ *   `<html>` start tag parsed on its own
  */
 function adoptDocumentLang(root) {
   const documentElement = shimDocumentElement();
@@ -856,11 +1273,8 @@ function adoptDocumentLang(root) {
 }
 
 /**
- * Parse `html`, pre-render every custom element found in `resolved`, and stringify. Pure over
- * (`html`, `resolved`, `providedProperties`), so the resolution fixpoint can call it repeatedly
- * with a growing map of resolved tags and provider results (see {@link renderToString}).
- * @param {string} html
- * @param {{
+ * The options of one transform pass.
+ * @typedef {{
  *   resolved: Object<string, ResolvedEntry>,
  *   onUnresolved?: (tag: string) => void,
  *   serializeState?: boolean,
@@ -868,57 +1282,344 @@ function adoptDocumentLang(root) {
  *   providedProperties?: Map<string, object | symbol>,
  *   onPendingProperties?: (instanceKey: string, tag: string, node: import('node-html-parser').HTMLElement) => void,
  *   styleLinks?: { path: string },
- * }} options - `resolved` maps tags to their entries; `onUnresolved` reports misses;
+ *   memo?: RenderMemo,
+ *   cache?: boolean,
+ * }} TransformOptions - `resolved` maps tags to their entries; `onUnresolved` reports misses;
  *   `onError` records render errors (T-020); `providedProperties`/`onPendingProperties` carry the
  *   property-provider state across passes (T-009); `styleLinks` is the normalized link-mode
- *   option (T-032).
- * @return {string}
+ *   option (T-032); `memo` is where the passes of one render keep what they read from the
+ *   document (T-036); `cache` is whether the render cache is on for this render (T-037).
  */
-function runTransform(
-  html,
-  {
-    resolved,
-    onUnresolved,
-    serializeState,
-    onError,
-    providedProperties,
-    onPendingProperties,
-    styleLinks,
-  },
-) {
-  const root = parse(html, PARSE_OPTIONS);
-  adoptDocumentLang(root);
-  // Link mode (T-032) needs a `<head>` to put the import lines into — they are what makes every
-  // engine wait for the sheets before the first paint. Input without one (a fragment) keeps its
-  // styles inline.
-  const head = styleLinks ? root.querySelector("head") : null;
-  // Collect global styles up front, before any generated shadow templates are spliced in, so we
-  // only ever adopt the input document's own stylesheets.
-  const globalStyles = collectGlobalStyles(root);
-  const stateMap = {};
-  const linkedSheets = head ? new Set() : undefined;
-  transformNode(root, {
-    resolved,
+
+/**
+ * What the passes of one render read from the document and share (T-036): every pass renders the
+ * same input, and none of this depends on which tags are resolved yet. `html` is the input it was
+ * read from; `scan` is `null` for an input without a custom-element tag.
+ * @typedef {{
+ *   html?: string,
+ *   scan?: import("./scan-document.js").DocumentScan | null,
+ *   sources?: { globalStyles: { node: import('node-html-parser').HTMLElement, html: string }[], loader: import("./scan-document.js").ScannedStyleSource | undefined },
+ *   htmlTag?: import('node-html-parser').HTMLElement,
+ * }} RenderMemo
+ */
+
+/**
+ * Switches for the tests of this package, not part of its API (the package entry does not export
+ * them). `fullParse: true` makes every pass parse the whole document, which is what every pass did
+ * before T-036 and what a pass still falls back to; a test sets it to hold the output of both ways
+ * against each other.
+ */
+export const internals = { fullParse: false };
+
+/**
+ * The context one pass renders against.
+ * @param {TransformOptions} options
+ * @param {{ node: import('node-html-parser').HTMLElement, html: string }[]} globalStyles
+ * @param {boolean} hasHead - whether the input has a `<head>` for the import lines of link mode
+ *   (T-032). They are what makes every engine wait for the sheets before the first paint, so input
+ *   without one (a fragment) keeps its styles inline.
+ * @return {TransformContext}
+ */
+function createTransformContext(options, globalStyles, hasHead) {
+  return {
+    resolved: options.resolved,
     globalStyles,
     lightStyleIds: new Set(),
-    onUnresolved,
-    onError,
-    serializeState,
-    stateMap,
+    onUnresolved: options.onUnresolved,
+    onError: options.onError,
+    serializeState: options.serializeState,
+    stateMap: {},
     storeKeys: new Set(),
     keyCounter: { n: 0 },
-    providedProperties,
-    onPendingProperties,
-    styleLinks: head ? styleLinks : undefined,
-    linkedSheets,
-  });
-  if (serializeState && Object.keys(stateMap).length > 0) {
-    appendStateScript(root, stateMap);
+    providedProperties: options.providedProperties,
+    onPendingProperties: options.onPendingProperties,
+    styleLinks: hasHead ? options.styleLinks : undefined,
+    linkedSheets: hasHead && options.styleLinks ? new Set() : undefined,
+    // The language is read here, after the pass has adopted the one of its document (T-026): a
+    // component may render by it, so it is part of what a cached render was made for.
+    cache: options.cache
+      ? {
+          prefix: JSON.stringify([
+            globalThis.document?.documentElement?.lang ?? "",
+            Boolean(options.serializeState),
+          ]),
+        }
+      : undefined,
+  };
+}
+
+/**
+ * Pre-render every custom element of `html` that is in `resolved`, and return the document. Pure
+ * over (`html`, `resolved`, `providedProperties`), so the resolution fixpoint can call it
+ * repeatedly with a growing map of resolved tags and provider results (see {@link renderToString}).
+ *
+ * It reads only the elements it changes and leaves the text around them as it is (T-036, see
+ * {@link transformRanges}). Where that is not possible it parses the whole document
+ * ({@link transformDocument}), which costs more and gives the same elements.
+ * @param {string} html
+ * @param {TransformOptions} options
+ * @return {string}
+ */
+function runTransform(html, options) {
+  if (!internals.fullParse) {
+    const out = transformRanges(html, options);
+    if (out !== undefined) return out;
+  }
+  return transformDocument(html, options);
+}
+
+/**
+ * One transform pass over the whole document as a tree: parse it, render every resolved element
+ * in place, and write the tree back. Its cost follows the size of the document, and what the
+ * parser makes of the markup around the elements is what comes out (an end tag it added, a stray
+ * one it dropped).
+ * @param {string} html
+ * @param {TransformOptions} options
+ * @return {string}
+ */
+function transformDocument(html, options) {
+  const root = parse(html, PARSE_OPTIONS);
+  adoptDocumentLang(root);
+  const head = options.styleLinks ? root.querySelector("head") : null;
+  // Collect global styles up front, before any generated shadow templates are spliced in, so we
+  // only ever adopt the input document's own stylesheets.
+  const context = createTransformContext(
+    options,
+    collectGlobalStyles(root),
+    Boolean(head),
+  );
+  transformNode(root, context);
+  if (options.serializeState && Object.keys(context.stateMap).length > 0) {
+    appendStateScript(root, context.stateMap);
   }
   // Every pass renders from the original input, so the lines never reach a later pass — they
   // are only in what the converged pass returns.
-  if (head && linkedSheets.size > 0) appendStyleLinkLoader(head, linkedSheets);
+  if (head && context.linkedSheets.size > 0)
+    appendStyleLinkLoader(head, context.linkedSheets);
   return root.toString();
+}
+
+/**
+ * Parse one region of the document, and check that the parser reads it as the scan did: one
+ * element of that name, from the first character to the last. The parser sets the end of an
+ * element's range only where it finds the end tag that closes it, so a region with an element
+ * inside that never ends, or with an end tag written differently, does not pass. A region that
+ * passes is read the same on its own as inside the document, because nothing the parser decides
+ * inside an element depends on what is around it.
+ * @param {string} html
+ * @param {import("./scan-document.js").ScannedRegion} region
+ * @return {import('node-html-parser').HTMLElement | undefined} the parsed region, its element the
+ *   only child; `undefined` when the parser disagrees
+ */
+function parseRegion(html, { start, end, name }) {
+  const fragment = parse(html.slice(start, end), PARSE_OPTIONS);
+  const [element] = fragment.childNodes;
+  return fragment.childNodes.length === 1 &&
+    element.nodeType === NodeType.ELEMENT_NODE &&
+    element.rawTagName === name &&
+    element.range[0] === 0 &&
+    element.range[1] === end - start
+    ? fragment
+    : undefined;
+}
+
+/**
+ * Parse every region of a text, each checked by {@link parseRegion}.
+ * @param {string} text
+ * @param {import("./scan-document.js").ScannedRegion[]} regions
+ * @return {Map<import("./scan-document.js").ScannedRegion, import('node-html-parser').HTMLElement> | undefined}
+ *   `undefined` when the parser reads one of them differently than the scan
+ */
+function parseRegions(text, regions) {
+  const fragments = new Map();
+  for (const region of regions) {
+    const fragment = parseRegion(text, region);
+    if (!fragment) return undefined;
+    fragments.set(region, fragment);
+  }
+  return fragments;
+}
+
+/**
+ * Go through the steps of a pass in document order: report a tag no source resolves, render a
+ * region. The order is the one a walk over the parsed text would have, so everything that counts
+ * along the way (the `ejs:key`s, the light-DOM styles already written, the sheets linked) comes
+ * out the same.
+ * @param {(string | import("./scan-document.js").ScannedRegion)[]} steps
+ * @param {Map<import("./scan-document.js").ScannedRegion, import('node-html-parser').HTMLElement>} fragments
+ * @param {TransformContext} context
+ * @return {{ start: number, end: number, text: string }[]} the rendered regions, as the text to
+ *   put in their place
+ */
+function renderSteps(steps, fragments, context) {
+  const edits = [];
+  for (const step of steps) {
+    if (typeof step === "string") {
+      context.onUnresolved?.(step);
+      continue;
+    }
+    const fragment = fragments.get(step);
+    transformNode(fragment, context);
+    edits.push({ start: step.start, end: step.end, text: fragment.toString() });
+  }
+  return edits;
+}
+
+/**
+ * Replace ranges of a text. An edit with `start === end` adds text at that place.
+ * @param {string} text
+ * @param {{ start: number, end: number, text: string }[]} edits - ranges that do not overlap
+ * @return {string}
+ */
+function applyEdits(text, edits) {
+  edits.sort((a, b) => a.start - b.start || a.end - b.end);
+  let out = "";
+  let position = 0;
+  for (const edit of edits) {
+    out += text.slice(position, edit.start) + edit.text;
+    position = edit.end;
+  }
+  return out + text.slice(position);
+}
+
+/**
+ * Read the global style sources the scan found, each as a node of its own, like
+ * {@link collectGlobalStyles} reads them from the tree: every `<style>` and
+ * `<link rel="stylesheet">` outside of a `<template>`. The `<style>` in the `<head>` that carries
+ * the import lines of an earlier render (T-032) is no source; it is returned as `loader`.
+ * @param {string} html
+ * @param {import("./scan-document.js").DocumentScan} scan
+ * @return {{ globalStyles: { node: import('node-html-parser').HTMLElement, html: string }[], loader: import("./scan-document.js").ScannedStyleSource | undefined }}
+ */
+function readStyleSources(html, scan) {
+  const globalStyles = [];
+  const { head } = scan;
+  let loader;
+  for (const source of scan.styleSources) {
+    const [node] = parse(
+      html.slice(source.start, source.end),
+      PARSE_OPTIONS,
+    ).querySelectorAll(GLOBAL_STYLE_SELECTOR);
+    if (!node) continue;
+    if (!node.hasAttribute(STYLE_LINK_LOADER_ATTRIBUTE)) {
+      globalStyles.push({ node, html: node.toString() });
+    } else if (
+      !loader &&
+      source.contentStart !== undefined &&
+      head &&
+      source.start > head.start &&
+      source.end <= head.end
+    ) {
+      loader = source;
+    }
+  }
+  return { globalStyles, loader };
+}
+
+/**
+ * One transform pass that reads only what it changes (T-036, GH issue #16): a scan finds the
+ * outermost elements the catalog resolves, each is parsed and rendered on its own, and its output
+ * goes back into the text in place of the element. The text around the elements is never parsed,
+ * so it comes out byte for byte as it went in, and the cost of a pass follows the elements on the
+ * page instead of its size. A document without a custom-element tag is returned as it is.
+ *
+ * Everything inside an element works as in {@link transformDocument}, through the same
+ * {@link transformNode}: nested elements, slotted children, light-DOM components. What a render
+ * takes from the document around the elements comes from the scan: the global style sources, the
+ * `<html lang>`, and the places where the state script and the import lines of link mode go.
+ * The scan is made once for all passes of a render (`options.memo`).
+ *
+ * Returns `undefined` when the document cannot be rendered this way, and the caller parses it as
+ * a whole: an element that never ends or that the parser reads differently than the scan, a
+ * `<head>` or `<body>` inside of an element, or a component that adopts global styles by a
+ * selector that asks where a source sits in the document. A pass that gives up after it has
+ * reported tags or errors reports them again from the parsed document; every receiver in
+ * {@link renderToString} keeps the first report of a tag, so that changes nothing.
+ * @param {string} html
+ * @param {TransformOptions} options
+ * @return {string | undefined}
+ */
+function transformRanges(html, options) {
+  const { resolved, memo = {} } = options;
+  if (memo.html !== html) {
+    memo.html = html;
+    memo.scan = mayHaveCustomElements(html) ? scanDocument(html) : null;
+    memo.sources = undefined;
+    memo.htmlTag = undefined;
+  }
+  const { scan } = memo;
+  if (!scan) return html;
+  for (const tag in resolved)
+    if (DOCUMENT_BOUND.has(resolved[tag].Constructor)) return undefined;
+
+  const found = findRegions(scan, (tag) => Boolean(resolved[tag]?.Constructor));
+  if (!found) return undefined;
+  const { steps, regions } = found;
+  if (regions.length === 0) {
+    // Nothing to render (the first pass of every render, before any tag is resolved): the tags
+    // are reported, the document stays as it is.
+    for (const tag of steps) options.onUnresolved?.(tag);
+    return html;
+  }
+
+  // Parse every region before the first one renders: a pass that cannot go on gives up here,
+  // before any component has run.
+  const fragments = parseRegions(html, regions);
+  if (!fragments) return undefined;
+
+  const { globalStyles, loader } = (memo.sources ??= readStyleSources(
+    html,
+    scan,
+  ));
+  // The state script goes in front of the end tag of the `<body>`, the import lines of link mode
+  // in front of the end tag of the `<head>` (or into the `<style>` an earlier render left there).
+  // Both need that end tag, in text this pass does not replace.
+  const head =
+    options.styleLinks && scan.head?.end >= 0 ? scan.head : undefined;
+  const body = options.serializeState ? scan.body : undefined;
+  const stateScriptPosition = body?.end >= 0 ? body.end : html.length;
+  const loaderPosition = loader ? loader.contentEnd : head?.end;
+  const insideRegion = (position) =>
+    regions.some(({ start, end }) => start < position && position < end);
+  if (
+    (body && (insideRegion(body.start) || insideRegion(stateScriptPosition))) ||
+    (head && (insideRegion(head.start) || insideRegion(loaderPosition)))
+  )
+    return undefined;
+
+  if (scan.htmlTag)
+    adoptDocumentLang((memo.htmlTag ??= parse(scan.htmlTag, PARSE_OPTIONS)));
+  const context = createTransformContext(options, globalStyles, Boolean(head));
+  context.sourcesWithoutDocument = true;
+
+  let edits;
+  try {
+    edits = renderSteps(steps, fragments, context);
+  } catch (error) {
+    if (error === DOCUMENT_NEEDED) return undefined;
+    throw error;
+  }
+
+  if (options.serializeState && Object.keys(context.stateMap).length > 0)
+    edits.push({
+      start: stateScriptPosition,
+      end: stateScriptPosition,
+      text: stateScript(context.stateMap),
+    });
+  if (head && context.linkedSheets.size > 0) {
+    const present = loader
+      ? html.slice(loader.contentStart, loader.contentEnd)
+      : "";
+    const lines = styleLinkLines(context.linkedSheets, present);
+    if (lines)
+      edits.push({
+        start: loaderPosition,
+        end: loaderPosition,
+        text: loader ? lines : styleLinkLoader(lines),
+      });
+  }
+
+  return applyEdits(html, edits);
 }
 
 /**
@@ -955,13 +1656,17 @@ function runTransform(
  *     See {@link https://webtides.github.io/element-js-ssr-renderer/progressive-hydration}.
  * The key is `component` — deliberately not `constructor`, which every plain object already
  * resolves through its prototype chain, making detection (and forgetting the key) ambiguous.
- * @typedef {{ component: CustomElementConstructor | (() => Promise<unknown>), styles?: string | string[], adoptGlobalStyles?: boolean | string | string[], loading?: string }} ComponentConfig
+ *   - **`cache`** — `false` keeps the component out of the render cache (T-037); overrides the
+ *     class's own `static cache`.
+ * @typedef {{ component: CustomElementConstructor | (() => Promise<unknown>), styles?: string | string[], adoptGlobalStyles?: boolean | string | string[], loading?: string, cache?: boolean }} ComponentConfig
  */
 
 /**
  * The uniform shape the transform renders against, normalized from whatever a source yielded.
  * `injectedSheets` is filled on first use in link mode (T-032): the injected styles as sheets.
- * @typedef {{ Constructor: CustomElementConstructor, injected?: {index: number, css: string}[], injectedSheets?: (import("./style-links.js").LinkableSheet | undefined)[], adoptGlobalStyles?: boolean | string | string[], loading?: string }} ResolvedEntry
+ * `cache` is `false` for a component that opted out of the render cache (T-037); `cacheable` is
+ * filled on first use with whether its renders may be cached at all.
+ * @typedef {{ Constructor: CustomElementConstructor, injected?: {index: number, css: string}[], injectedSheets?: (import("./style-links.js").LinkableSheet | undefined)[], adoptGlobalStyles?: boolean | string | string[], loading?: string, cache?: boolean, cacheable?: boolean }} ResolvedEntry
  */
 
 /**
@@ -1050,9 +1755,10 @@ async function toResolvedEntry(value, tag) {
     return {
       Constructor: value,
       loading: normalizeLoading(value.loading, tag),
+      cache: value.cache,
     };
   if (isComponentConfig(value)) {
-    let { component, styles, adoptGlobalStyles, loading } = value;
+    let { component, styles, adoptGlobalStyles, loading, cache } = value;
     if (typeof component === "function" && !isElementClass(component))
       component = defaultPick(await component());
     if (!isElementClass(component))
@@ -1071,6 +1777,8 @@ async function toResolvedEntry(value, tag) {
       // A ComponentConfig `loading` wins over the class's own `static loading` (T-029) — same
       // outside-the-component override philosophy as `adoptGlobalStyles`.
       loading: normalizeLoading(loading ?? component.loading, tag),
+      // The same for the opt-out of the render cache (T-037).
+      cache: cache ?? component.cache,
     };
   }
   return undefined;
@@ -1270,6 +1978,26 @@ function composeSources(sources) {
  * input without a `<head>` (a fragment). Light-DOM components are not affected — their styles
  * are in the page once already.
  *
+ * Only the elements a render changes are parsed (T-036): the outermost elements a source resolves
+ * are found in the text, each is rendered on its own, and its output goes back in its place. The
+ * markup around them comes out byte for byte as it went in, and a document without a custom
+ * element costs one look at its text. A document whose elements cannot be taken apart like this
+ * (one that never ends) is parsed as a whole, as before; the markup around its elements is then
+ * what the parser writes back.
+ *
+ * `cache` turns on the **render cache** (T-037): what a component generates for one input is
+ * kept in the process, and the next element with that input — on the same page or in a later
+ * request — gets it without a render. The input is the component's class, the attributes of its
+ * element, the language of the document, and the children of the element where the render reads
+ * them (a component that only slots them is found whatever they are). Stored is the component's
+ * own markup; the elements nested in it and in its children are rendered every time, each through
+ * the cache itself. Never from the cache: any element while a `properties` provider is set, an
+ * element whose component has serialized state under `serializeState`, and a component that opts
+ * out with `static cache = false` or `cache: false` on its {@link ComponentConfig} — the way out
+ * for a component whose render reads anything else (the time, a value the app sets per request).
+ * The cache is one for the process, holds `maximumSize` characters (default 8 000 000) and drops
+ * what was used longest ago.
+ *
  * @param {string} html - an HTML document or fragment (e.g. a framework's rendered response)
  * @param {{
  *   resolve?: Catalog | ((tag: string) => *) | Array<Catalog | ((tag: string) => *)>,
@@ -1281,6 +2009,7 @@ function composeSources(sources) {
  *   properties?: PropertyProvider,
  *   context?: *,
  *   styleLinks?: import("./style-links.js").StyleLinks,
+ *   cache?: import("./render-cache.js").RenderCache,
  * }} [options]
  *   `resolve` is a {@link Catalog} (a `{ tag: Class }` / `import.meta.glob()` map, eager classes,
  *   lazy loaders and {@link ComponentConfig} objects auto-detected) or a `(tag) => …` resolver
@@ -1296,7 +2025,9 @@ function composeSources(sources) {
  *   page-level pre/post pipeline described above. `properties` is the per-instance
  *   {@link PropertyProvider} described above; `context` is the opaque per-render value handed to
  *   each of its calls. `styleLinks` (default off) is link mode as described above: `true` links
- *   the sheets under `/_element-styles/`, `{ path }` names another URL path.
+ *   the sheets under `/_element-styles/`, `{ path }` names another URL path. `cache` (default
+ *   off) is the render cache as described above: `true` turns it on, `{ maximumSize }` names how
+ *   many characters it may hold.
  * @return {Promise<string>} the HTML with custom elements pre-rendered
  */
 export async function renderToString(
@@ -1311,12 +2042,15 @@ export async function renderToString(
     properties,
     context,
     styleLinks,
+    cache,
   } = {},
 ) {
   setSerializeStateConfig(serializeState);
   // Validated up front: a transforms/properties config mistake must fail immediately, not mid-render.
   const { pre, post } = normalizeTransforms(transforms);
   const styleLinkOptions = normalizeStyleLinks(styleLinks);
+  const cacheOptions = normalizeCache(cache);
+  if (cacheOptions) setMaximumCacheSize(cacheOptions.maximumSize);
   if (properties != null && typeof properties !== "function")
     throw new TypeError(
       "[element-js-ssr-renderer] `properties` must be a provider function " +
@@ -1346,6 +2080,8 @@ export async function renderToString(
   // provider is called at most once per distinct instance; identical instances share the call.
   const providedProperties = properties ? new Map() : undefined;
   const providerErrors = properties ? new Map() : undefined;
+  // What the passes read from the document once (T-036): every pass renders the same input.
+  const memo = {};
 
   // The transform passes adopt the input's `<html lang>` onto the shim document (T-026); restore
   // the pre-render value afterwards so it never leaks into a later render of a different page (an
@@ -1396,6 +2132,10 @@ export async function renderToString(
             }
           : undefined,
         styleLinks: styleLinkOptions,
+        memo,
+        // With a property provider nothing comes from the cache: what an element renders then
+        // depends on what the provider returns for this request.
+        cache: Boolean(cacheOptions) && !properties,
       });
 
       const fresh = [...misses].filter((tag) => !attempted.has(tag));

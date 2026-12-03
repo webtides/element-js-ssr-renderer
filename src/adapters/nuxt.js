@@ -59,6 +59,7 @@ import { transformHtmlResponse } from "./transform-response.js";
  *   transforms?: { pre?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[], post?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[] },
  *   properties?: import("../render-to-string.js").PropertyProvider,
  *   styleLinks?: import("../style-links.js").StyleLinks,
+ *   cache?: import("../render-cache.js").RenderCache,
  * }} [options]
  * @return {(response: { body: unknown, headers?: Record<string, string>, statusCode?: number }, hookContext?: { event?: any }) => Promise<void>}
  *   a `render:response` hook handler
@@ -72,6 +73,7 @@ export function elementSSR({
   transforms,
   properties,
   styleLinks,
+  cache,
 } = {}) {
   const options = {
     resolve,
@@ -81,6 +83,7 @@ export function elementSSR({
     serializeState,
     transforms,
     properties,
+    cache,
   };
   // Normalized here so a mistake in the option fails at setup, not on the first request.
   normalizeStyleLinks(styleLinks);

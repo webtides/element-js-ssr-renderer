@@ -36,6 +36,7 @@ export default defineConfig({
         items: [
           { text: "Rendering & hydration", link: "/concepts/" },
           { text: "Style handling", link: "/concepts/styles" },
+          { text: "What a render costs", link: "/concepts/performance" },
         ],
       },
       {

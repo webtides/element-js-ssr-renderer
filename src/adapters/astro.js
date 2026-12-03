@@ -70,6 +70,7 @@ import { transformHtmlResponse } from "./transform-response.js";
  *   transforms?: { pre?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[], post?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[] },
  *   properties?: import("../render-to-string.js").PropertyProvider,
  *   styleLinks?: import("../style-links.js").StyleLinks,
+ *   cache?: import("../render-cache.js").RenderCache,
  * }} [options]
  * @return {(context: any, next: () => Promise<Response>) => Promise<Response>}
  */
@@ -82,6 +83,7 @@ export function elementSSR({
   transforms,
   properties,
   styleLinks,
+  cache,
 } = {}) {
   // Normalized here so a mistake in the option fails at setup, not on the first request.
   const styleLinkOptions = normalizeStyleLinks(styleLinks);
@@ -109,6 +111,7 @@ export function elementSSR({
       serializeState,
       transforms,
       properties,
+      cache,
       // A prerendered page ends up as a file — no middleware answers for its sheets there.
       styleLinks: context.isPrerendered ? undefined : styleLinks,
       // The property provider's per-request `context` is Astro's APIContext (request, params,

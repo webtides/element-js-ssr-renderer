@@ -17,6 +17,7 @@ Full documentation lives at **<https://webtides.github.io/element-js-ssr-rendere
 - [Resolving components](https://webtides.github.io/element-js-ssr-renderer/resolving-components) — eager vs. lazy, multiple sources
 - [Progressive hydration](https://webtides.github.io/element-js-ssr-renderer/progressive-hydration) — per-component `loading` declarations + the client autoloader
 - [Style handling](https://webtides.github.io/element-js-ssr-renderer/concepts/styles) — what a page pays per instance, and link mode
+- [What a render costs](https://webtides.github.io/element-js-ssr-renderer/concepts/performance) — the numbers, and the render cache
 - [Framework integrations](https://webtides.github.io/element-js-ssr-renderer/frameworks/) — Node/Express, Astro, SvelteKit, Nuxt, Vite, Eleventy
 - [API reference](https://webtides.github.io/element-js-ssr-renderer/api/)
 
@@ -73,6 +74,19 @@ wire, but not off the HTML the server builds and the browser parses. The opt-in 
 by the request-time adapters. See
 [Style handling](https://webtides.github.io/element-js-ssr-renderer/concepts/styles) for the numbers and
 the details.
+
+## What a render costs
+
+The renderer reads only the custom elements of a page: the markup around them is not parsed and comes back
+byte for byte, and a page without a custom element is returned as it is. A 338 kB page with twelve buttons
+renders in about 3 ms — parsing that page alone would take 23 ms.
+
+On a page of many elements the components are the cost. The opt-in **render cache** (`cache: true`) keeps
+what a component generated for one input and uses it for every later element with that input, across
+requests: two hundred buttons go from about 10 ms to about 1 ms. Components with serialized state, a
+`Store` or a property provider are never cached; a component that reads the time or other outside state
+opts out with `static cache = false`. See
+[What a render costs](https://webtides.github.io/element-js-ssr-renderer/concepts/performance).
 
 ## Examples
 

@@ -71,6 +71,7 @@ import { renderToString } from "../render-to-string.js";
  *   transforms?: { pre?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[], post?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[] },
  *   properties?: import("../render-to-string.js").PropertyProvider,
  *   styleLinks?: import("../style-links.js").StyleLinks,
+ *   cache?: import("../render-cache.js").RenderCache,
  * }} [options]
  * @return {(this: { page?: { outputPath?: string | false } }, content: string) => string | Promise<string>}
  *   an Eleventy transform — pass it to `eleventyConfig.addTransform(name, fn)`
@@ -84,6 +85,7 @@ export function elementSSR({
   transforms,
   properties,
   styleLinks,
+  cache,
 } = {}) {
   // Link mode (T-032) needs something that answers the sheet URLs. At build time that means
   // writing the sheets as files, which this adapter does not do yet (T-032.4) — and output that
@@ -102,6 +104,7 @@ export function elementSSR({
     serializeState,
     transforms,
     properties,
+    cache,
   };
   // Regular function (not arrow): Eleventy invokes the transform with `this.page` bound, which an
   // arrow function could not read. Runs for every output file, so gate on the .html output path —

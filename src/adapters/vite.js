@@ -106,6 +106,7 @@ function isInside(dir, file) {
  *   transforms?: { pre?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[], post?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[] },
  *   properties?: import("../render-to-string.js").PropertyProvider,
  *   styleLinks?: import("../style-links.js").StyleLinks,
+ *   cache?: import("../render-cache.js").RenderCache,
  * }} [options]
  *   A `properties` provider receives Vite's `transformIndexHtml` context (`path`, `filename`,
  *   `server` in dev, `bundle`/`chunk` at build) as its `context` — there is no request at build
@@ -122,6 +123,7 @@ export function elementSSR({
   transforms,
   properties,
   styleLinks,
+  cache,
 } = {}) {
   // Link mode (T-032) needs something that answers the sheet URLs. At build time that means
   // writing the sheets as files, which this adapter does not do yet (T-032.4) — and output that
@@ -203,6 +205,7 @@ export function elementSSR({
           serializeState,
           transforms,
           properties,
+          cache,
           // The property provider's per-page `context` is Vite's transformIndexHtml context
           // (path, filename, server in dev, bundle/chunk at build).
           context: viteContext,

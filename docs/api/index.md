@@ -25,6 +25,7 @@ renderToString(
     properties?: PropertyProvider,
     context?: unknown,
     styleLinks?: StyleLinks,
+    cache?: RenderCache,
   },
 ): Promise<string>
 ```
@@ -42,7 +43,12 @@ renderToString(
 | `options.context`        | Opaque per-render value handed to every `properties` call; the adapters set their framework's native request object. See [below](#properties).                                                         |
 | `options.styleLinks`     | Opt into link mode: a shadow component's styles as a `<link>` to one sheet per class instead of text in every instance. Defaults to off. See [below](#stylelinks).                                     |
 
-**Returns** a `Promise` of the HTML with every resolved custom element pre-rendered in place.
+| `options.cache` | Opt into the render cache: what a component generated for one input is kept and used for every later element with that input. Defaults to off. See [below](#cache). |
+
+**Returns** a `Promise` of the HTML with every resolved custom element pre-rendered in place. Everything
+outside of those elements comes back as it went in, byte for byte, and a page without a custom element is
+returned as it is — the cost of a render follows the elements on a page, not its size. See
+[What a render costs](/concepts/performance).
 
 Resolution and rendering interleave as a fixpoint: each pass renders with the tags resolved so far and reports
 the ones it couldn't resolve; those are resolved in parallel (each module imported once, and
@@ -166,6 +172,7 @@ options?: {
   },
   properties?: PropertyProvider,
   styleLinks?: StyleLinks, // not in the Vite and Eleventy adapters yet
+  cache?: RenderCache,
 }
 ```
 
@@ -222,6 +229,7 @@ type ComponentConfig = {
   styles?: string | string[];
   adoptGlobalStyles?: boolean | string | string[];
   loading?: Loading;
+  cache?: boolean;
 };
 ```
 
@@ -235,6 +243,7 @@ component and poking element-js internals (`_styles` / `_options`). Also valid a
 | `styles`            | CSS injected **ahead of the component's own styles**: into the Declarative Shadow DOM template (after adopted globals) for shadow components, inlined before the markup for light-DOM ones. The hook for build-time per-component CSS (Tailwind utility subsets, critical CSS), styling DSD content at first paint. |
 | `adoptGlobalStyles` | Overrides the instance's element-js option at render time (`true` \| `false` \| selector \| selectors).                                                                                                                                                                                                             |
 | `loading`           | The component's [progressive-hydration loading declaration](/progressive-hydration) (`'server'` \| `'client'` \| `'hydrate:<trigger>'`), stamped as `ejs-loading` on each host element; overrides the class's own `static loading`.                                                                                 |
+| `cache`             | `false` keeps the component out of the [render cache](#cache); overrides the class's own `static cache`.                                                                                                                                                                                                            |
 
 Injected styles are emitted under a renderer-owned `TAGNAME-SSR{index}` id-space (e.g. `EL-BUTTON-SSR0`), so
 element-js' own `TAGNAME{index}` hydration ids — and their client-side de-dup — stay untouched. For light-DOM
@@ -359,6 +368,10 @@ attributes` — attributes win because they are explicit in the source markup.
   deterministic over their input. Calls run **in parallel** per fixpoint pass, so per-instance fetches
   never serialize, and components that only appear in another component's generated template get provided
   too.
+- **`node` is the element, not the page.** It has its attributes and everything in it. Its ancestors end
+  at the outermost custom element the renderer resolves — `node.closest(…)` does not reach the `<body>` or
+  the markup around that element, which the renderer never parses. What a provider needs from the page
+  belongs in an attribute or in `context`.
 - **Failures are isolated** like a throwing `template()`: the instance's element is left untouched and the
   failure reports through [`onError`](#onerror) once per tag. A non-object return (or a bare
   non-function `properties` value) fails loudly instead of silently providing nothing.
@@ -508,6 +521,56 @@ order never change:
 The CSS is served as the component wrote it — no minifying, no rewriting. One consequence: a relative
 `url(…)` in a component's CSS resolves against the sheet's URL in link mode and against the page's URL
 inline. See [Limitations](/reference/limitations) for the remaining caveats.
+
+### `cache`
+
+```ts
+type RenderCache = boolean | { maximumSize?: number };
+
+cache?: RenderCache;
+```
+
+Opt into the **render cache**. Without it every custom element on a page runs its component's
+`template()`, in every render. With it the renderer keeps what a component generated for one input — its
+class, its attributes, the language of the document, and its children if the component reads them — and
+uses that for every later element with the same input, in this render and in the ones after it. The
+output is the same as without the cache. See
+[What a render costs → The render cache](/concepts/performance#the-render-cache) for what an entry holds
+and for the numbers.
+
+```js
+await renderToString(html, { resolve: catalog, cache: true });
+```
+
+| Value                        | Effect                                                                   |
+| ---------------------------- | ------------------------------------------------------------------------ |
+| `false`, omitted             | Every element is rendered (the default).                                 |
+| `true`                       | The cache is on and holds up to 8 000 000 characters.                    |
+| `{ maximumSize: 2_000_000 }` | The cache is on and holds up to that many characters of keys and markup. |
+
+There is one cache per process (per isolate on a Worker runtime), shared by every render: what was used
+longest ago is dropped first, and the size is the one the latest render asked for. A typo'd key or a value
+that is no size throws a `TypeError` when the option is read.
+
+Some renders never come from the cache, and nothing has to be configured for them:
+
+- every element while a [`properties`](#properties) provider is set;
+- a component with serialized state ([`serializeState`](#serializestate) on and a state that is not
+  empty), and a component with a `Store` among its properties;
+- the elements nested in a cached component's template and its slotted children — they are rendered every
+  time, each through the cache on its own.
+
+The cache assumes that a component generates the same markup for the same input. One that reads something
+else while it renders — the time, a random number, a module-level counter — opts out:
+
+```js
+class LiveClock extends TemplateElement {
+  static cache = false;
+}
+
+// or in the catalog, for a component you do not own — this wins over the class
+resolve: { "x-live-clock": { component: LiveClock, cache: false } }
+```
 
 ## `lockdownFetch(options?)`
 

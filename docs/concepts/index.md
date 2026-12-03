@@ -1,15 +1,17 @@
 # Rendering & hydration
 
 This page explains what the renderer does to each custom element it finds, and how the output hydrates on
-the client. For the style-specific rules, see [Style handling](/concepts/styles).
+the client. For the style-specific rules, see [Style handling](/concepts/styles); for what a render costs
+and the opt-in render cache, see [What a render costs](/concepts/performance).
 
 ## The render loop
 
-The renderer parses your HTML into a tree and walks it. For every element whose tag resolves to an
+The renderer finds the custom elements in your HTML and parses each of them with everything in it — the
+markup around them is not parsed and comes back as you wrote it. For every element whose tag resolves to an
 element-js class, it builds an instance **without running the lifecycle** — it constructs the component,
 merges the parsed HTML attributes over the component's property defaults, then calls `template()` and
-stringifies the resulting `TemplateResult`. The rendered markup is spliced back into the tree in place.
-Walking is recursive, so custom elements nested in slotted content **and** in a component's own generated
+stringifies the resulting `TemplateResult`. The rendered markup goes back into the page in place.
+Rendering is recursive, so custom elements nested in slotted content **and** in a component's own generated
 template are rendered too.
 
 Attribute → property mapping mirrors element-js: dashed attribute names become camelCase properties, values

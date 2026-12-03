@@ -21,6 +21,26 @@ Append-only log of significant project changes. **Newest entries at the top.**
 
 ---
 
+## 2026-12-03 — Render cost follows the elements; opt-in render cache (issues #16, #17)
+
+**Tasks:** T-035, T-036, T-037
+
+- Maintainer decision on 2026-12-03: both issues go into 0.5.0, in the order benchmark → #16 → #17, and the cache is off by default.
+- T-035: `npm run benchmark` (`benchmark/render.js`), six cases with element-library's button and input field, median of 30 runs. It showed two separate costs: the page (parse + serialise of 338 kB is 23 ms, and a render did it twice) and the components (about 50 µs per button, most of it parsing the generated template).
+- T-036 (GH issue #16): a pass no longer parses the document. One scan per render with the parser's own tokenizer pattern (`src/scan-document.js`) finds the custom-element tags, the global style sources and where `<head>` and `<body>` end; per pass the outermost resolved elements are parsed one by one, rendered with the unchanged `transformNode`, and put back into the text. A page without a hyphenated tag is returned after one regular-expression test.
+- Safety net instead of a second parser: every region is checked against node-html-parser (exactly one element of that name, from the first character to the last — the parser sets the end of a range only where it finds the closing tag). Anything else falls back to the previous code, a parse of the whole document: an element without an end tag or with misnested tags in it, a `<head>`/`<body>` or an insert position inside of a rendered element, an `adoptGlobalStyles` selector that asks where a source sits (a selector of tag, id, classes and attributes is answered without the document). A class that needed the document once is remembered, so its pages are parsed as a whole right away.
+- Behaviour that changed with T-036: markup outside of the rendered elements comes back byte for byte (before: as the parser wrote it, with what it repaired); a property provider's `node` has no ancestors outside of the outermost resolved element; with `styleLinks`, a `<head>` without an end tag keeps the styles inline. `adoptGlobalStyles` selectors with ancestors keep working, through the fallback.
+- The scan's pattern is a copy of the parser's. A test holds it against the installed parser, and it is the same in 7.0.1, 7.0.2 and 7.1.0 — the whole `^7.0.1` range today.
+- T-037 (GH issue #17): opt-in render cache, `cache: true | { maximumSize }` on `renderToString` and all six adapters. An entry holds only what a component generates itself — the markup of its template as the parser writes it back, nested custom elements not rendered. Nested elements, slotted children and all style tags are worked out each time an entry is used, so nothing of another component, of the document's styles, of link mode or of state is in an entry, and the output is byte for byte the output without the cache.
+- Key: class (a number per class, not the tag name), attributes as written, `<html lang>`, the `serializeState` flag — and the children only for a component whose render reads them, which the node-backed getters report. A component that only slots its children is found whatever is in it.
+- Never cached, without configuration: any element while a `properties` provider is set, a component with serialized state, a component with a `Store` among its properties, a component that threw, a render that would differ as text. Opt-out for a component that reads outside state: `static cache = false`, or `cache: false` on its `ComponentConfig` (wins over the class).
+- Store (`src/render-cache.js`): one map per process, least recently used out first, bounded by characters (default 8 000 000). Keys and markup are copied before they are stored — a piece cut out of a page would keep the whole page in memory.
+- Measured on one machine (Node 26), before → after → after with a warm cache: 338 kB page with 12 buttons 52.9 → 2.9 → 2.3 ms; 338 kB without elements 25.1 → 0.2 → 0.2 ms; small page with 12 buttons 0.78 → 0.70 → 0.11 ms; 200 equal buttons 10.8 → 10.4 → 1.2 ms; 200 buttons with 200 labels 11.8 → 10.3 → 1.3 ms; 60 input fields 3.8 → 3.7 → 0.3 ms.
+- Noted, not changed: every pass of the fixpoint renders from the input again, so a component whose template has tags that are not in the page is rendered once per pass. The cache turns the later passes into lookups.
+- +80 tests (suite at 316): `test/scan-document.test.js` (16), `test/render-ranges.test.js` (27), `test/render-cache.test.js` (37); the TypeScript consumer fixture covers `RenderCache`, `cache` on every adapter and on `ComponentConfig`.
+- Verified beyond the suite: the whole suite once with the parse of the whole document forced (only the five tests that pin byte identity differ) and once with the cache forced on (only the three tests that need a render without the cache and one fixture component that counts its instances on purpose differ); `npm run docs:build` clean.
+- Docs: new page `docs/concepts/performance.md` ("What a render costs", in the sidebar), `cache` and `ComponentConfig.cache` in the API reference, the provider's `node` under `properties`, two bullets under Limitations, a section in `README.md`.
+
 ## 2026-12-03 — Docs: client-inserted elements and the autoloader, the shim as a browser (issues #18, #14)
 
 **Tasks:** T-033, T-034

@@ -21,6 +21,7 @@ import { renderToString } from "../render-to-string.js";
  *   properties?: import("../render-to-string.js").PropertyProvider,
  *   context?: *,
  *   styleLinks?: import("../style-links.js").StyleLinks,
+ *   cache?: import("../render-cache.js").RenderCache,
  * }} [options] - forwarded to {@link renderToString}; the calling adapter sets `context` to its
  *   framework's native per-request object for the `properties` provider
  * @return {Promise<Response>} the original response if non-HTML, else a new one with the same

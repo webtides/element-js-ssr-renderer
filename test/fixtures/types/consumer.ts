@@ -10,6 +10,7 @@ import type {
   ComponentConfig,
   PageTransform,
   PropertyProvider,
+  RenderCache,
   StyleLinks,
 } from "@webtides/element-js-ssr-renderer";
 import { autoload } from "@webtides/element-js-ssr-renderer/autoloader";
@@ -31,6 +32,7 @@ class ExampleElement extends HTMLElement {}
 const componentConfig: ComponentConfig = {
   component: ExampleElement,
   styles: ":host { display: block; }",
+  cache: false,
 };
 const catalog: Catalog = {
   "x-example": ExampleElement,
@@ -79,6 +81,19 @@ export const requestTimeAdapters = [
 ];
 export const sheetRoute: (event: unknown) => Promise<Response | undefined> =
   elementStyleSheets({ resolve: catalog, serializeState: true, styleLinks });
+const cache: RenderCache = { maximumSize: 1_000_000 };
+export const cached: string = await renderToString("<x-example></x-example>", {
+  resolve: catalog,
+  cache,
+});
+export const cachingAdapters = [
+  astroElementSSR({ resolve: catalog, cache: true }),
+  eleventyElementSSR({ resolve: catalog, cache }),
+  nodeElementSSR({ resolve: catalog, cache }),
+  nuxtElementSSR({ resolve: catalog, cache }),
+  sveltekitElementSSR({ resolve: catalog, cache }),
+  viteElementSSR({ resolve: catalog, cache }),
+];
 export const restoreFetch: () => void = lockdownFetch({
   allowOrigins: ["https://example.com"],
 });
@@ -98,5 +113,9 @@ export const notANumber: number = await renderToString("");
 export const brokenStyleLinks: StyleLinks = { paht: "/styles/" };
 // @ts-expect-error styleLinks takes a boolean or an object, not a path string
 await renderToString("", { styleLinks: "/styles/" });
+// @ts-expect-error `size` is not a cache option
+export const brokenCache: RenderCache = { size: 100 };
+// @ts-expect-error cache takes a boolean or an object, not a number
+await renderToString("", { cache: 100 });
 // @ts-expect-error not a loading declaration
 export const brokenLoading: Loading = "hydrate:whenever";

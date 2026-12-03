@@ -64,6 +64,7 @@ import { isStyleLinkRequest, normalizeStyleLinks } from "../style-links.js";
  *   transforms?: { pre?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[], post?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[] },
  *   properties?: import("../render-to-string.js").PropertyProvider,
  *   styleLinks?: import("../style-links.js").StyleLinks,
+ *   cache?: import("../render-cache.js").RenderCache,
  * }} [options]
  * @return {(req: any, res: any, next: () => void) => void} a Connect-style middleware
  */
@@ -76,6 +77,7 @@ export function elementSSR({
   transforms,
   properties,
   styleLinks,
+  cache,
 } = {}) {
   const options = {
     resolve,
@@ -86,6 +88,7 @@ export function elementSSR({
     transforms,
     properties,
     styleLinks,
+    cache,
   };
   // Normalized here so a mistake in the option fails at setup, not on the first request.
   const styleLinkOptions = normalizeStyleLinks(styleLinks);

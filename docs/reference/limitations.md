@@ -34,6 +34,22 @@
   server-side library that checks for a browser in order to refuse (the SDKs of model providers) refuses
   on the server until it gets its own opt-in. See
   [Installation → The process looks like a browser](/guide/installation#the-process-looks-like-a-browser).
+- **The page around the elements is not parsed.** The renderer reads only the custom elements it renders;
+  everything else comes back as it went in, byte for byte. Three things follow:
+  - **Markup is not repaired.** A missing end tag or a stray one outside of the rendered elements stays in
+    the output as written, also for a [`post` transform](/api/#transforms).
+  - **A property provider's `node` has no page around it.** Its ancestors end at the outermost custom
+    element the renderer resolves. See [API → properties](/api/#properties).
+  - **Some pages are parsed as a whole after all**, at the cost that has: a resolved custom element without
+    an end tag or with misnested tags in it, a `<head>` or `<body>` inside of a custom element, an
+    `adoptGlobalStyles` selector that asks where a style sits (`head > style`). The output is the same
+    elements either way. See [What a render costs](/concepts/performance#the-cost-follows-the-elements).
+- **The render cache assumes a render is a function of its input.** With [`cache`](/api/#cache) on, a
+  component is rendered once per class, attributes, document language and — if it reads them — children.
+  A component whose markup depends on anything else (the time, randomness, module-level state, a global
+  set per request) shows what it rendered first until it opts out with `static cache = false`. Stores,
+  serialized state and property providers are recognised and never cached. The attributes are compared as
+  written: the same attributes in another order are a second entry.
 - **Light-DOM introspection is read-only.** The children/query surface hands the template parsed-HTML nodes —
   a close but not identical Element API, sufficient for the read-only introspection templates do, not for
   mutation or layout measurement.

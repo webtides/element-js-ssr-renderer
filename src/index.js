@@ -11,4 +11,5 @@ export {
  * @typedef {import("./render-to-string.js").PageTransform} PageTransform
  * @typedef {import("./render-to-string.js").PageTransformContext} PageTransformContext
  * @typedef {import("./style-links.js").StyleLinks} StyleLinks
+ * @typedef {import("./render-cache.js").RenderCache} RenderCache
  */

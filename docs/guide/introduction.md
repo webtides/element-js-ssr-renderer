@@ -21,9 +21,9 @@ Both output paths carry element-js' `<!--template-part-->` hydration markers, so
 
 element-js does the heavy lifting: `` html`…` `` produces a `TemplateResult` whose `.toString()` is a complete,
 DOM-free SSR renderer, and `TemplateResult.renderInto()` detects pre-rendered markup and hydrates it. This
-package is the glue: it parses your HTML, and for each registered tag it constructs the component, maps
-attributes to properties, calls `template().toString()`, and splices the result back in — wrapping shadow
-components in Declarative Shadow DOM and inlining their styles.
+package is the glue: it finds the custom elements in your HTML, and for each registered tag it constructs the
+component, maps attributes to properties, calls `template().toString()`, and splices the result back in —
+wrapping shadow components in Declarative Shadow DOM and inlining their styles.
 
 Shadow components also adopt the document's global stylesheets (every `<style>` / `<link rel="stylesheet">`
 in the input, wherever it sits) into their shadow root, mirroring element-js' `adoptGlobalStyles` option:
