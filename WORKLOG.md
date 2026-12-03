@@ -21,6 +21,14 @@ Append-only log of significant project changes. **Newest entries at the top.**
 
 ---
 
+## 2026-12-03 — node-html-parser from 7.1.0
+
+**Tasks:** T-038
+
+- The dependency range goes from `^7.0.1` to `^7.1.0`. The styles for an `adoptGlobalStyles` selector are picked with `HTMLElement.matches()` (since T-005), and the parser has that method since 7.1.0 only — checked in the packages of 7.0.1, 7.0.2 and 7.1.0. A consumer whose lockfile held 7.0.x got `node.matches is not a function` for such a selector. Found while reading the three versions for T-036.
+- `package-lock.json`: the range in the root entry is edited by hand, the resolved version was 7.1.0 already (the trap in the 2026-11-17 entry). `npm ci`, `npm test` and `npm run docs:build` replayed in a `node:22` linux/amd64 container.
+- The range now holds one released version, 7.1.0 — the one the scan's tokenizer pattern (T-036) is tested against.
+
 ## 2026-12-03 — Render cost follows the elements; opt-in render cache (issues #16, #17)
 
 **Tasks:** T-035, T-036, T-037
