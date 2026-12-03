@@ -47,6 +47,13 @@ const html = await renderToString(
 > **Import order matters.** Component classes are `class … extends HTMLElement`, evaluated at import time,
 > so `@webtides/element-js-ssr-renderer/dom-shim` must be imported before any component module.
 
+> **A process with the shim looks like a browser.** `window`, `document` and `navigator` are defined for the
+> whole process, so a library that checks for a browser finds one. A server-side SDK that refuses to run in
+> a browser (`@anthropic-ai/sdk`, `openai`: _"It looks like you're running in a browser-like environment"_)
+> then refuses on the server. Pass its own opt-in — `dangerouslyAllowBrowser: true` for both — in code that
+> only the server loads. See
+> [Installation → The process looks like a browser](https://webtides.github.io/element-js-ssr-renderer/guide/installation#the-process-looks-like-a-browser).
+
 On the client, import the matching `…/define` (or `…/all`) so the elements upgrade and hydrate:
 
 ```js

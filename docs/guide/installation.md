@@ -49,6 +49,34 @@ the network during SSR (latency in the render path, SSRF), opt into
 [`lockdownFetch`](/api/#lockdownfetch-options): typically one call in the server entry, right after the
 shim import.
 
+### The process looks like a browser
+
+The shim installs its globals for the whole process, and they stay for as long as it lives. `window`,
+`document` and `navigator` are defined, so a `typeof window !== "undefined"` check takes the browser path.
+For component code that is the point: the browser path lands on the inert stubs instead of a
+`ReferenceError`.
+
+Every other library in the process sees the same globals, and some use that check for the opposite
+purpose — to **refuse**. The SDKs of model providers do: `@anthropic-ai/sdk` and `openai` throw _"It looks
+like you're running in a browser-like environment"_ when a client is constructed, to keep an API key out of
+a browser. With the shim loaded they throw on the server.
+
+Such a library has its own option that allows it to run. Both SDKs take `dangerouslyAllowBrowser: true`:
+
+```js
+// a module that only the server loads
+const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true });
+```
+
+The option switches off the guard that keeps the key out of a browser, so it belongs in code that never
+reaches a client bundle — in SvelteKit a module under `$lib/server/`. The failure is easy to miss: unit
+tests rarely load the shim, and a fallback around the call swallows the exception. Check one real call in
+the running server.
+
+The same holds for any library that branches on `typeof window` or `typeof document`: in this process it
+takes its browser branch. When a server-side library behaves differently only where the shim is loaded,
+look at that check first.
+
 ## On the client
 
 The renderer only produces markup. To make the pre-rendered elements upgrade and **hydrate**, import the

@@ -29,6 +29,11 @@
   values in `connected()`, which runs on the client only. The one page-aware value:
   `document.documentElement.lang` follows the input's `<html lang>` during a render. See
   [Installation → What the shim provides](/guide/installation#what-the-shim-provides).
+- **A process with the dom-shim looks like a browser.** `window`, `document` and `navigator` are defined
+  for the whole process, not only during a render — component modules read them when they are imported. A
+  server-side library that checks for a browser in order to refuse (the SDKs of model providers) refuses
+  on the server until it gets its own opt-in. See
+  [Installation → The process looks like a browser](/guide/installation#the-process-looks-like-a-browser).
 - **Light-DOM introspection is read-only.** The children/query surface hands the template parsed-HTML nodes —
   a close but not identical Element API, sufficient for the read-only introspection templates do, not for
   mutation or layout measurement.
@@ -60,6 +65,12 @@
   base triggers (`onIdle`, `onVisible`, `onDelay(ms)`, `onMedia(query)`); `&&` / `||` combinators and
   `hydrate:onInteraction` with event replay are deliberately out of scope for now. Unknown trigger values
   fail open (warn + load immediately).
+- **An element the client inserts shows its children until its tag is defined.** The autoloader loads a
+  tag's module when it first sees an element of it. An element a framework inserts after a client-side
+  navigation has no server-rendered shadow root, so what is in it is ordinary page content for that long —
+  also what a closed dialog or drawer is meant to hide. The page closes that time with `load(tag)` ahead of
+  the insert or a `:not(:defined)` rule; see
+  [Progressive hydration → Elements the client inserts](/progressive-hydration#elements-the-client-inserts).
 
 ## Roadmap
 

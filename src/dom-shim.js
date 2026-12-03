@@ -221,6 +221,10 @@ globalThis.dispatchEvent ??= () => true;
 // Last, so every stub above is already in place when code reaches them via `window.…`.
 // This makes `typeof window !== "undefined"` checks take the browser path — which is the point:
 // that path then lands on the inert stubs instead of a ReferenceError.
+// The other side of it (T-034): with `window`, `window.document` and `navigator` defined, the whole
+// process looks like a browser, also to a library that uses the check to refuse (the SDKs of model
+// providers). The globals cannot be limited to a render: component modules read them at import.
+// Documented in docs/guide/installation.md, "The process looks like a browser".
 globalThis.window ??= globalThis;
 
 // ---------------------------------------------------------------------------------------------

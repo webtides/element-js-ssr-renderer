@@ -269,6 +269,31 @@ describe("autoload", () => {
     expect(customElements.get("x-mutated")).toBe(Widget);
   });
 
+  it("load(tag) defines a tag ahead of its first element, so a later insert is defined at once (T-033)", async () => {
+    const Widget = class extends HTMLElement {};
+    const loader = vi.fn(async () => ({ default: Widget }));
+    const handle = start({ resolve: { "x-ahead": loader } });
+    await handle.load("x-ahead");
+    expect(customElements.get("x-ahead")).toBe(Widget);
+    const element = document.createElement("x-ahead");
+    document.body.appendChild(element);
+    // No wait: the element is an instance of its class in the task of the insert.
+    expect(element).toBeInstanceOf(Widget);
+    await settle();
+    expect(loader).toHaveBeenCalledTimes(1);
+  });
+
+  it("load(tag) does not look at ejs-loading (T-033)", async () => {
+    document.body.innerHTML =
+      '<x-ahead-server ejs-loading="server"></x-ahead-server>';
+    const Widget = class extends HTMLElement {};
+    const handle = start({ resolve: { "x-ahead-server": Widget } });
+    await settle();
+    expect(customElements.get("x-ahead-server")).toBeUndefined();
+    await handle.load("x-ahead-server");
+    expect(customElements.get("x-ahead-server")).toBe(Widget);
+  });
+
   it("tolerates side-effect modules that define the tag themselves", async () => {
     document.body.innerHTML = "<x-side-effect></x-side-effect>";
     const Widget = class extends HTMLElement {};

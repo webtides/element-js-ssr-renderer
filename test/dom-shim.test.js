@@ -9,6 +9,16 @@ describe("dom-shim browser-API coverage", () => {
     expect(window.matchMedia).toBe(globalThis.matchMedia);
   });
 
+  it("makes the whole process look like a browser to a feature check, outside of a render too (T-034)", () => {
+    // The check with which server-side SDKs refuse to run in a browser (GH issue #14). It is
+    // documented in docs/guide/installation.md — a change here has to change that section.
+    const looksLikeBrowser =
+      typeof window !== "undefined" &&
+      typeof window.document !== "undefined" &&
+      typeof navigator !== "undefined";
+    expect(looksLikeBrowser).toBe(true);
+  });
+
   it("provides an inert matchMedia", () => {
     const mql = matchMedia("(min-width: 600px)");
     expect(mql.matches).toBe(false);

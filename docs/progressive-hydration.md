@@ -121,6 +121,60 @@ transforms: {
 Neither the marker's name (`data-ssr` is a recipe, on a standard element where `data-*` is the correct
 convention) nor the gate logic is baked into the autoloader — `eager` is just a boolean you compute.
 
+### Elements the client inserts
+
+Everything above is about server-rendered markup: the element stands rendered as Declarative Shadow DOM,
+and its definition only makes it work. An element the **client** creates is different — a framework
+inserts it after a client-side navigation, or a script calls `document.createElement()`. It has no shadow
+root, and the autoloader starts loading its module only when it sees the element. Until
+`customElements.define()` has run, the browser treats it as an unknown element, and its children are
+ordinary content of the page: they have a box, take a click and the focus, and a test tool finds them.
+
+That time is as long as loading the module takes — a network round trip at best, more on a slow connection
+or on a development server that serves every module by itself. For most components it is a moment of
+unstyled content. For a component that **hides** what is in it — a closed dialog, a drawer with a menu —
+it is content that should not be in the page at all: a second "Log out" next to the one in the sidebar.
+
+The autoloader cannot know which tags hide their content, so closing that time is up to the page (or to
+the library the components come from). There are two ways, and they combine.
+
+**Load the definition ahead.** `autoload()` returns `load(tag)`, which loads and defines a tag without an
+element of it in the page. Call it for the tags a later navigation brings — right away, or when that
+navigation becomes likely:
+
+```js
+const { load } = autoload({ resolve: catalog });
+
+// The dialog and the drawer only arrive with a navigation on the client.
+load("el-dialog");
+load("el-drawer");
+```
+
+`load()` loads each tag at most once, does not look at `ejs-loading`, and resolves when the tag is defined
+— `await` it before the insert where the insert is yours.
+
+**Hide the element until it is defined.** A rule in the page's stylesheet, for the tags that hide their
+content and for no others:
+
+```css
+el-dialog:not(:defined),
+el-drawer:not(:defined) {
+  display: none;
+}
+```
+
+The rule matches a **server-rendered** element too, until its definition has loaded, and hides what the
+server rendered for that long. For a closed dialog that changes nothing. Keep it away from two kinds of
+tags: one declared `server` is never defined and would stay hidden, and one declared `hydrate:onVisible`
+has no box while hidden, never comes into view and so never loads.
+
+Neither way covers the last frame. element-js attaches the shadow root of an element the client created in
+the animation frame after it has connected, so a _defined_ element still shows its children until then
+([element-js#203](https://github.com/webtides/element-js/issues/203)). A component that shows nothing
+while it is closed can close that frame itself, by attaching an empty shadow root when it connects —
+the dialog and the drawer of `@webtides/element-library` do
+([element-library#216](https://github.com/webtides/element-library/issues/216)).
+
 ## Typed declarations
 
 The autoloader subpath exports a `Loading` type (template-literal typed), so `static loading` gets code

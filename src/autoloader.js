@@ -120,7 +120,9 @@ function onIdle(callback) {
  *   `root` (default `document`) — the subtree to discover and observe.
  * @return {{ load: (tag: string) => Promise<void>, stop: () => void }} `load` triggers a tag's
  *   load by hand (cached, resolves after define; a failed load resolves too — it is reported, not
- *   thrown). `stop` disconnects discovery and the trigger observers; already-started loads finish,
+ *   thrown). It needs no element of the tag in the page and does not look at `ejs-loading`: the
+ *   way to define a tag ahead of an element the client inserts later, which has no server-rendered
+ *   shadow root and shows its children until its tag is defined (T-033). `stop` disconnects discovery and the trigger observers; already-started loads finish,
  *   and already-scheduled timers/idle callbacks still fire.
  */
 export function autoload({ resolve, eager = false, root } = {}) {

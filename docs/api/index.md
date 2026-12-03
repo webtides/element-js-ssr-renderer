@@ -575,6 +575,10 @@ autoload(options: {
 on a failed load — failures are reported, not thrown); `stop()` disconnects discovery and the trigger
 observers (already-scheduled timers and idle callbacks still fire).
 
+`load(tag)` needs no element of the tag in the page and does not look at `ejs-loading`. That makes it the
+way to define a tag **ahead** of an element the client inserts later — see
+[Elements the client inserts](/progressive-hydration#elements-the-client-inserts).
+
 - Discovery is an initial scan plus a `MutationObserver`, so elements parsed or inserted later (streaming
   HTML, client-side navigation, re-rendered CMS markup) are picked up too.
 - Each tag loads **at most once** — the first trigger of any instance wins, `customElements.define` then

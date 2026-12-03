@@ -21,6 +21,15 @@ Append-only log of significant project changes. **Newest entries at the top.**
 
 ---
 
+## 2026-12-03 — Docs: client-inserted elements and the autoloader, the shim as a browser (issues #18, #14)
+
+**Tasks:** T-033, T-034
+
+- GH issue #18: an element the client inserts has no server-rendered shadow root and shows its children until the autoloader has loaded and defined its tag. New section "Elements the client inserts" in `docs/progressive-hydration.md`: `load(tag)` ahead of the first element, or a `:not(:defined)` rule for the tags that hide their content. The rule also matches server-rendered elements until they are defined, so it is wrong for `server` tags (never defined) and for `hydrate:onVisible` (checked in Chromium 156: an element with `display: none` reports `isIntersecting: false`, so it never loads). The frame between definition and first render stays with element-js (webtides/element-js#203).
+- No `preload` option: `load()` already defines a tag without an element of it in the page. Two tests pin that, and that `load()` does not look at `ejs-loading`.
+- GH issue #14: with the shim loaded, `window`, `window.document` and `navigator` are defined for the whole process, and a server-side SDK that refuses to run in a browser refuses on the server. Documented in `README.md`, `docs/guide/installation.md` ("The process looks like a browser") and `docs/reference/limitations.md`, with the remedy: the SDK's own `dangerouslyAllowBrowser: true` (same name in `@anthropic-ai/sdk` and `openai`, read from their sources), in code only the server loads. A test pins the effect.
+- Decision: the globals are not limited to a render. Component modules evaluate `extends HTMLElement` and `window` checks when they are imported, so the issue is closed through its documentation criterion.
+
 ## 2026-12-03 — Link mode: shadow styles by reference (T-032, issue #15)
 
 **Tasks:** T-031, T-032.1, T-032.2, T-032.3
