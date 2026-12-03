@@ -116,6 +116,21 @@ On the Node runtime, use Hono's Node server and bridge the request through the s
 [`renderToString`](/api/#rendertostring) in a Hono middleware — for an edge/Workers deployment the
 runtime-FS caveats apply, so resolve with a static catalog.
 
+## Link mode
+
+With [`styleLinks`](/api/#stylelinks) each shadow root links to one sheet per component class instead of
+carrying the styles as text — and the middleware answers the requests for those sheets itself:
+
+```js
+app.use(elementSSR({ resolve: [catalog], styleLinks: true }));
+```
+
+`GET` and `HEAD` requests below `/_element-styles/` (or your `styleLinks.path`) are answered before your
+routes run; a URL there that is not a sheet falls through to them. If the middleware is mounted under a
+path (`app.use("/shop", …)`), name the full path the browser requests:
+`styleLinks: { path: "/shop/_element-styles/" }`. See
+[Style handling → Link mode](/concepts/styles#link-mode) for what the page looks like.
+
 ## Streaming
 
 This adapter **buffers the whole response**, then transforms once. That's correct for the ordinary

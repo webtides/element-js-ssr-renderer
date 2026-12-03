@@ -47,6 +47,12 @@ element-js-ssr-renderer catalog ./components -o ./_catalog.js
 
 :::
 
+::: info `styleLinks` is not supported yet
+[Link mode](/api/#stylelinks) needs something that answers the URLs of the linked sheets, and a build
+writes files instead. Until the transform writes the sheets as files too, it throws at setup when
+`styleLinks` is set; leave the option out and the styles stay inline.
+:::
+
 ## Transform order
 
 Eleventy runs every transform over **every** output file, so the adapter gates on the output path —

@@ -1,4 +1,8 @@
-export { renderToString, glob } from "./render-to-string.js";
+export {
+  renderToString,
+  glob,
+  styleSheetResponse,
+} from "./render-to-string.js";
 
 /**
  * @typedef {import("./render-to-string.js").Catalog} Catalog
@@ -6,4 +10,5 @@ export { renderToString, glob } from "./render-to-string.js";
  * @typedef {import("./render-to-string.js").PropertyProvider} PropertyProvider
  * @typedef {import("./render-to-string.js").PageTransform} PageTransform
  * @typedef {import("./render-to-string.js").PageTransformContext} PageTransformContext
+ * @typedef {import("./style-links.js").StyleLinks} StyleLinks
  */

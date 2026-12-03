@@ -46,6 +46,39 @@ export default defineNuxtConfig({
 
 :::
 
+## Link mode
+
+With [`styleLinks`](/api/#stylelinks) each shadow root links to one sheet per component class instead of
+carrying the styles as text. Nitro's `render:response` hook only sees rendered pages, so the requests for
+the sheets need a route of their own — `elementStyleSheets` is the handler for it. Give both the same
+options:
+
+```js
+// server/plugins/element-ssr.js
+import "@webtides/element-js-ssr-renderer/dom-shim";
+import {
+  elementSSR,
+  elementStyleSheets,
+} from "@webtides/element-js-ssr-renderer/nuxt";
+import Button from "@webtides/element-library/button";
+
+const options = {
+  resolve: [{ "el-button": Button }],
+  styleLinks: true,
+};
+
+export default defineNitroPlugin((nitroApp) => {
+  nitroApp.hooks.hook("render:response", elementSSR(options));
+  nitroApp.router.get("/_element-styles/**", elementStyleSheets(options));
+});
+```
+
+The route is relative to `app.baseURL`, while `styleLinks.path` is the full path the browser requests — with
+a base of `/docs/` the route stays `/_element-styles/**` and the option becomes
+`styleLinks: { path: "/docs/_element-styles/" }`. **Prerendered pages keep their inline styles** (`nuxt
+generate`, `routeRules` with `prerender`): no server answers the sheet URLs for them. See
+[Style handling → Link mode](/concepts/styles#link-mode) for what the page looks like.
+
 ## Runnable example
 
 A complete, runnable version lives in

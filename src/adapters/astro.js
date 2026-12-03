@@ -1,3 +1,5 @@
+import { styleSheetResponse } from "../render-to-string.js";
+import { isStyleLinkRequest, normalizeStyleLinks } from "../style-links.js";
 import { transformHtmlResponse } from "./transform-response.js";
 
 /**
@@ -52,6 +54,13 @@ import { transformHtmlResponse } from "./transform-response.js";
  * Astro's `APIContext` as its `context`, so it can read the request while fetching per-instance
  * properties.
  *
+ * Pass `styleLinks: true` for **link mode**: every shadow root links one sheet per component
+ * class instead of carrying the style text (see
+ * {@link import('../render-to-string.js').renderToString}). The middleware answers the requests
+ * for those sheets itself, before `next()`. A **prerendered** page (`context.isPrerendered`)
+ * keeps its inline styles: its HTML is written to a file, and nothing would answer the sheet
+ * URLs where that file is served from.
+ *
  * @param {{
  *   resolve?: import('../render-to-string.js').Catalog | ((tag: string) => *) | Array<import('../render-to-string.js').Catalog | ((tag: string) => *)>,
  *   onUnresolved?: (tag: string) => void,
@@ -60,6 +69,7 @@ import { transformHtmlResponse } from "./transform-response.js";
  *   serializeState?: boolean,
  *   transforms?: { pre?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[], post?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[] },
  *   properties?: import("../render-to-string.js").PropertyProvider,
+ *   styleLinks?: import("../style-links.js").StyleLinks,
  * }} [options]
  * @return {(context: any, next: () => Promise<Response>) => Promise<Response>}
  */
@@ -71,8 +81,25 @@ export function elementSSR({
   serializeState = false,
   transforms,
   properties,
+  styleLinks,
 } = {}) {
+  // Normalized here so a mistake in the option fails at setup, not on the first request.
+  const styleLinkOptions = normalizeStyleLinks(styleLinks);
   return async (context, next) => {
+    // Link mode (T-032): a request for a linked sheet is answered here and never reaches a route.
+    const pathname = context.url?.pathname;
+    if (
+      isStyleLinkRequest(styleLinkOptions, context.request?.method, pathname)
+    ) {
+      const sheet = await styleSheetResponse(pathname, {
+        resolve,
+        exclude,
+        onError,
+        styleLinks,
+      });
+      if (sheet) return sheet;
+    }
+
     const response = await next();
     return transformHtmlResponse(response, {
       resolve,
@@ -82,6 +109,8 @@ export function elementSSR({
       serializeState,
       transforms,
       properties,
+      // A prerendered page ends up as a file — no middleware answers for its sheets there.
+      styleLinks: context.isPrerendered ? undefined : styleLinks,
       // The property provider's per-request `context` is Astro's APIContext (request, params,
       // locals, …) — the object this middleware itself receives.
       context,

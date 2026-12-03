@@ -105,6 +105,7 @@ function isInside(dir, file) {
  *   serializeState?: boolean,
  *   transforms?: { pre?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[], post?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[] },
  *   properties?: import("../render-to-string.js").PropertyProvider,
+ *   styleLinks?: import("../style-links.js").StyleLinks,
  * }} [options]
  *   A `properties` provider receives Vite's `transformIndexHtml` context (`path`, `filename`,
  *   `server` in dev, `bundle`/`chunk` at build) as its `context` — there is no request at build
@@ -120,7 +121,17 @@ export function elementSSR({
   serializeState = false,
   transforms,
   properties,
+  styleLinks,
 } = {}) {
+  // Link mode (T-032) needs something that answers the sheet URLs. At build time that means
+  // writing the sheets as files, which this adapter does not do yet (T-032.4) — and output that
+  // links to sheets nobody serves is worse than a clear error.
+  if (styleLinks != null && styleLinks !== false)
+    throw new Error(
+      "[element-js-ssr-renderer] `styleLinks` is not supported by the Vite plugin yet: " +
+        "it builds static files, and the linked style sheets would have to be written as files " +
+        "too. Leave the option out to keep the styles inline.",
+    );
   // The auto-discovered catalog of this project's own components — rebuilt from `components` on
   // startup and, in dev, whenever a file there is added/removed/edited. A mutable holder so the
   // render handler always composes the latest version without the plugin being re-created.

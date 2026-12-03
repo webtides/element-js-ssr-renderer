@@ -131,3 +131,77 @@ describe("property provider context (node)", () => {
     expect(provider.mock.calls[0][0].context.response).toBe(res);
   });
 });
+
+/** A full document — link mode needs a `<head>` for its import lines. */
+const documentWith = (body) =>
+  `<!doctype html><html><head><title>t</title></head><body>${body}</body></html>`;
+
+describe("link mode (node)", () => {
+  const options = { resolve: { "el-button": Button }, styleLinks: true };
+
+  /** Run the middleware for one request and await the finished response. */
+  async function request(req, handler) {
+    const res = mockRes({ "content-type": "text/html" });
+    const next = vi.fn(() => handler?.(res));
+    elementSSR(options)(req, res, next);
+    await res.done;
+    return { res, next };
+  }
+
+  it("links the styles of a page and answers the request for the sheet itself", async () => {
+    const page = await request({ method: "GET", url: "/" }, (res) =>
+      res.end(documentWith("<el-button>Save</el-button>")),
+    );
+    const href = page.res
+      .body()
+      .match(/<link id="EL-BUTTON0" rel="stylesheet" href="([^"]+)">/)[1];
+    expect(page.res.body()).toContain(`@import url("${href}") not all;`);
+
+    const sheet = await request({ method: "GET", url: href });
+    expect(sheet.next).not.toHaveBeenCalled();
+    expect(sheet.res.statusCode).toBe(200);
+    expect(sheet.res.header("content-type")).toBe("text/css; charset=utf-8");
+    expect(sheet.res.header("cache-control")).toContain("immutable");
+    expect(Number(sheet.res.header("content-length"))).toBe(
+      Buffer.byteLength(sheet.res.body()),
+    );
+    expect(sheet.res.body()).toBe(new Button()._styles[0]);
+  });
+
+  it("matches the path the browser requested when a framework mounts the app below one", async () => {
+    // Express strips the mount point off `req.url` and keeps the full path on `originalUrl`
+    const res = mockRes({ "content-type": "text/html" });
+    elementSSR({
+      resolve: { "el-button": Button },
+      styleLinks: { path: "/shop/_element-styles/" },
+    })(
+      {
+        method: "GET",
+        url: "/_element-styles/el-button.0.abc.css",
+        originalUrl: "/shop/_element-styles/el-button.0.abc.css",
+      },
+      res,
+      () => {},
+    );
+    await res.done;
+    expect(res.body()).toBe(new Button()._styles[0]);
+  });
+
+  it("hands a sheet request it cannot answer on to the app", async () => {
+    const { res, next } = await request(
+      { method: "GET", url: "/_element-styles/el-unknown.0.abc.css" },
+      (res) => res.end("<el-button>fallback</el-button>"),
+    );
+    expect(next).toHaveBeenCalledTimes(1);
+    // …where the response goes through the transform like any other
+    expect(res.body()).toContain("shadowrootmode");
+  });
+
+  it("only answers GET and HEAD", async () => {
+    const { next } = await request(
+      { method: "POST", url: "/_element-styles/el-button.0.abc.css" },
+      (res) => res.end("ok"),
+    );
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+});

@@ -35,6 +35,24 @@ export const onRequest = elementSSR({
 
 Then author components normally in `.astro` files and load their `define` modules in a client `<script>`.
 
+## Link mode
+
+With [`styleLinks`](/api/#stylelinks) each shadow root links to one sheet per component class instead of
+carrying the styles as text — and the middleware answers the requests for those sheets itself:
+
+```js
+export const onRequest = elementSSR({
+  resolve: { "el-button": Button },
+  styleLinks: true,
+});
+```
+
+That needs pages rendered on demand (an adapter such as `@astrojs/node`). **Prerendered pages keep their
+inline styles**: no middleware runs when they are requested later, so nothing could answer the sheet URLs.
+The adapter reads that from `context.isPrerendered`, which exists since Astro 5. With a `base` configured,
+name the full path the browser requests: `styleLinks: { path: "/docs/_element-styles/" }`. See
+[Style handling → Link mode](/concepts/styles#link-mode) for what the page looks like.
+
 ## Runnable example
 
 A complete, runnable version of this setup lives in

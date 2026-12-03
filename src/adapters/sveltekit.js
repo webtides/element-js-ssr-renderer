@@ -1,4 +1,5 @@
-import { renderToString } from "../render-to-string.js";
+import { renderToString, styleSheetResponse } from "../render-to-string.js";
+import { isStyleLinkRequest, normalizeStyleLinks } from "../style-links.js";
 
 /**
  * SvelteKit `handle` hook that pre-renders @webtides/element-js custom elements in every page's
@@ -39,6 +40,10 @@ import { renderToString } from "../render-to-string.js";
  * SvelteKit's `RequestEvent` as its `context`, so it can read the request while fetching
  * per-instance properties.
  *
+ * Pass `styleLinks: true` for **link mode**: every shadow root links one sheet per component
+ * class instead of carrying the style text (see {@link renderToString}). The hook answers the
+ * requests for those sheets itself, before it resolves the event.
+ *
  * @param {{
  *   resolve?: import('../render-to-string.js').Catalog | ((tag: string) => *) | Array<import('../render-to-string.js').Catalog | ((tag: string) => *)>,
  *   onUnresolved?: (tag: string) => void,
@@ -47,6 +52,7 @@ import { renderToString } from "../render-to-string.js";
  *   serializeState?: boolean,
  *   transforms?: { pre?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[], post?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[] },
  *   properties?: import("../render-to-string.js").PropertyProvider,
+ *   styleLinks?: import("../style-links.js").StyleLinks,
  * }} [options]
  * @return {(input: { event: any, resolve: (event: any, opts: { transformPageChunk: (chunk: { html: string, done: boolean }) => Promise<string> }) => any }) => any}
  */
@@ -58,6 +64,7 @@ export function elementSSR({
   serializeState = false,
   transforms,
   properties,
+  styleLinks,
 } = {}) {
   const options = {
     resolve,
@@ -67,8 +74,18 @@ export function elementSSR({
     serializeState,
     transforms,
     properties,
+    styleLinks,
   };
-  return ({ event, resolve: resolveEvent }) => {
+  // Normalized here so a mistake in the option fails at setup, not on the first request.
+  const styleLinkOptions = normalizeStyleLinks(styleLinks);
+  return async ({ event, resolve: resolveEvent }) => {
+    // Link mode (T-032): a request for a linked sheet is answered here and never reaches a route.
+    const pathname = event.url?.pathname;
+    if (isStyleLinkRequest(styleLinkOptions, event.request?.method, pathname)) {
+      const sheet = await styleSheetResponse(pathname, options);
+      if (sheet) return sheet;
+    }
+
     let buffer = "";
     return resolveEvent(event, {
       transformPageChunk: async ({ html, done }) => {

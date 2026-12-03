@@ -16,6 +16,7 @@ Full documentation lives at **<https://webtides.github.io/element-js-ssr-rendere
 - [Introduction & how it works](https://webtides.github.io/element-js-ssr-renderer/guide/introduction)
 - [Resolving components](https://webtides.github.io/element-js-ssr-renderer/resolving-components) — eager vs. lazy, multiple sources
 - [Progressive hydration](https://webtides.github.io/element-js-ssr-renderer/progressive-hydration) — per-component `loading` declarations + the client autoloader
+- [Style handling](https://webtides.github.io/element-js-ssr-renderer/concepts/styles) — what a page pays per instance, and link mode
 - [Framework integrations](https://webtides.github.io/element-js-ssr-renderer/frameworks/) — Node/Express, Astro, SvelteKit, Nuxt, Vite, Eleventy
 - [API reference](https://webtides.github.io/element-js-ssr-renderer/api/)
 
@@ -55,6 +56,16 @@ import "@webtides/element-library/button/define";
 That's the floor — every component imported and listed up front. To load components lazily (the cold-start /
 serverless / edge win), compose multiple sources, or wire the renderer into a meta-framework, see the
 [documentation](https://webtides.github.io/element-js-ssr-renderer/).
+
+## Styles and page size
+
+Every instance of a shadow component carries its styles inside its own shadow root — by default as text. A
+page with fifty buttons carries the button's styles fifty times: compression takes most of that off the
+wire, but not off the HTML the server builds and the browser parses. The opt-in **link mode**
+(`styleLinks: true`) replaces the text with a `<link>` to one cacheable sheet per component class, served
+by the request-time adapters. See
+[Style handling](https://webtides.github.io/element-js-ssr-renderer/concepts/styles) for the numbers and
+the details.
 
 ## Examples
 

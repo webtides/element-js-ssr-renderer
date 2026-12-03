@@ -1,4 +1,5 @@
-import { renderToString } from "../render-to-string.js";
+import { renderToString, styleSheetResponse } from "../render-to-string.js";
+import { isStyleLinkRequest, normalizeStyleLinks } from "../style-links.js";
 
 /**
  * Connect-style Node middleware (`(req, res, next)`) that pre-renders @webtides/element-js custom
@@ -48,6 +49,12 @@ import { renderToString } from "../render-to-string.js";
  * `{ request, response }` — the middleware's own `req`/`res` — as its `context`, so it can read the
  * request while fetching per-instance properties.
  *
+ * Pass `styleLinks: true` for **link mode**: every shadow root links one sheet per component
+ * class instead of carrying the style text (see {@link renderToString}). The middleware answers
+ * the requests for those sheets itself and does not call `next()` for them. It reads the path
+ * from `req.originalUrl` where a framework sets it, so under a mount point (`app.use('/shop', …)`)
+ * the `path` in `styleLinks` is the full one the browser requests.
+ *
  * @param {{
  *   resolve?: import('../render-to-string.js').Catalog | ((tag: string) => *) | Array<import('../render-to-string.js').Catalog | ((tag: string) => *)>,
  *   onUnresolved?: (tag: string) => void,
@@ -56,6 +63,7 @@ import { renderToString } from "../render-to-string.js";
  *   serializeState?: boolean,
  *   transforms?: { pre?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[], post?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[] },
  *   properties?: import("../render-to-string.js").PropertyProvider,
+ *   styleLinks?: import("../style-links.js").StyleLinks,
  * }} [options]
  * @return {(req: any, res: any, next: () => void) => void} a Connect-style middleware
  */
@@ -67,6 +75,7 @@ export function elementSSR({
   serializeState = false,
   transforms,
   properties,
+  styleLinks,
 } = {}) {
   const options = {
     resolve,
@@ -76,9 +85,34 @@ export function elementSSR({
     serializeState,
     transforms,
     properties,
+    styleLinks,
   };
+  // Normalized here so a mistake in the option fails at setup, not on the first request.
+  const styleLinkOptions = normalizeStyleLinks(styleLinks);
 
   return (req, res, next) => {
+    // Link mode (T-032): a request for a linked sheet is answered here. Anything this cannot
+    // answer — an unknown tag, a sheet that fails to build — goes on to the app like any other
+    // request.
+    const url = req.originalUrl ?? req.url;
+    if (!isStyleLinkRequest(styleLinkOptions, req.method, url))
+      return transformResponse(req, res, next);
+    styleSheetResponse(url, options)
+      .then(async (sheet) => sheet && { sheet, body: await sheet.text() })
+      // A rethrowing `onError` rejects — the request is the app's then, like an unknown sheet.
+      .catch(() => undefined)
+      .then((answer) => {
+        if (!answer) return transformResponse(req, res, next);
+        res.statusCode = answer.sheet.status;
+        for (const [name, value] of answer.sheet.headers)
+          res.setHeader(name, value);
+        res.setHeader("content-length", Buffer.byteLength(answer.body));
+        res.end(answer.body);
+      });
+  };
+
+  /** Buffer the app's response and pre-render its HTML body once it ends. */
+  function transformResponse(req, res, next) {
     const originalWrite = res.write;
     const originalEnd = res.end;
     /** @type {Buffer[]} */
@@ -154,5 +188,5 @@ export function elementSSR({
     };
 
     next();
-  };
+  }
 }

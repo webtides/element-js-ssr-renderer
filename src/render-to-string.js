@@ -4,6 +4,17 @@ import {
   parseAttribute,
 } from "@webtides/element-js/src/util/AttributeParser";
 import { Store } from "@webtides/element-js/src/util/Store";
+import {
+  IMMUTABLE_CACHE_CONTROL,
+  MISMATCH_CACHE_CONTROL,
+  STYLE_LINK_LOADER_ATTRIBUTE,
+  classStyleSheets,
+  hashStyleText,
+  normalizeStyleLinks,
+  parseStyleLinkPath,
+  styleLinkImport,
+  styleLinkUrl,
+} from "./style-links.js";
 
 const PARSE_OPTIONS = { comment: true };
 
@@ -232,6 +243,102 @@ function ownStyleTags(styleEntries, idBase, skipIds) {
 }
 
 /**
+ * Render a shadow component's styles in link mode (T-032): an entry whose text is the sheet its
+ * class has at that index becomes a `<link rel="stylesheet">` to that sheet, under the same
+ * `TAGNAME{index}` id the inline `<style>` would carry. Any other entry — an instance that brings
+ * styles of its own, or a class without a readable sheet — stays an inline `<style>`, so link mode
+ * never changes which rules an instance gets, only where their text lives. Every linked URL is
+ * recorded in `context.linkedSheets` for the import lines in the `<head>`.
+ * @param {{index: number, css: string}[]} styleEntries
+ * @param {string} idBase - the element's upper-case tag name, plus `-SSR` for injected styles
+ * @param {(import("./style-links.js").LinkableSheet | undefined)[] | undefined} sheets - the
+ *   sheets these entries can be linked to, by index
+ * @param {string} tag - the element's lower-case tag name
+ * @param {boolean} injected - whether the entries are `ComponentConfig` styles
+ * @param {TransformContext} context
+ * @return {string}
+ */
+function linkedStyleTags(styleEntries, idBase, sheets, tag, injected, context) {
+  return styleEntries
+    .map(({ index, css }) => {
+      const id = `${idBase}${index}`;
+      const sheet = sheets?.[index];
+      if (!sheet || sheet.css !== css)
+        return `<style id="${id}">${css}</style>`;
+      const url = styleLinkUrl(
+        context.styleLinks.path,
+        tag,
+        injected,
+        index,
+        sheet.hash,
+      );
+      context.linkedSheets.add(url);
+      return `<link id="${id}" rel="stylesheet" href="${url}">`;
+    })
+    .join("");
+}
+
+/**
+ * The sheets of a resolved entry's injected `ComponentConfig` styles, by style index — built once
+ * per entry (an entry lives for one render, or one sheet request).
+ * @param {ResolvedEntry} entry
+ * @return {(import("./style-links.js").LinkableSheet | undefined)[]}
+ */
+function injectedStyleSheets(entry) {
+  if (!entry.injectedSheets) {
+    entry.injectedSheets = [];
+    for (const { index, css } of entry.injected ?? [])
+      entry.injectedSheets[index] = { css, hash: hashStyleText(css) };
+  }
+  return entry.injectedSheets;
+}
+
+/**
+ * The sheets of a component class for link mode, or `undefined` when its reference instance cannot
+ * be built — the component then keeps its inline styles.
+ * @param {CustomElementConstructor} Constructor
+ * @return {(import("./style-links.js").LinkableSheet | undefined)[] | undefined}
+ */
+function linkableClassSheets(Constructor) {
+  try {
+    return classStyleSheets(Constructor);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Add the import lines for the sheets a render linked to the document's `<head>` (T-032) — one
+ * `<style>` with one `@import url("…") not all;` per sheet. The condition never matches, so the
+ * rules stay out of the document; the browser loads the sheet all the same and holds the first
+ * paint for it. All lines share one `<style>`: element-js copies every global `<style>` into a
+ * constructed sheet on the client, and each copy of an import line costs a console warning there.
+ * A page that already carries the `<style>` (a second render over rendered output) gets the new
+ * lines added to it.
+ * @param {import('node-html-parser').HTMLElement} head
+ * @param {Iterable<string>} urls
+ */
+function appendStyleLinkLoader(head, urls) {
+  const existing = head.querySelector(`style[${STYLE_LINK_LOADER_ATTRIBUTE}]`);
+  const present = existing?.innerHTML ?? "";
+  const lines = [...urls]
+    .map(styleLinkImport)
+    .filter((line) => !present.includes(line))
+    .join("");
+  if (!lines) return;
+  if (existing) {
+    existing.textContent = present + lines;
+    return;
+  }
+  head.appendChild(
+    parse(
+      `<style ${STYLE_LINK_LOADER_ATTRIBUTE}>${lines}</style>`,
+      PARSE_OPTIONS,
+    ).childNodes[0],
+  );
+}
+
+/**
  * Whether `node` has an ancestor with the given lower-case tag name.
  * @param {import('node-html-parser').Node} node
  * @param {string} tag
@@ -247,14 +354,19 @@ function hasAncestorTag(node, tag) {
 /**
  * Gather the document's global stylesheets — every `<style>` / `<link rel="stylesheet">`, wherever
  * it sits in the input (not just `<head>`). Sources already scoped inside a `<template>` (i.e. an
- * existing shadow root) are skipped, since those aren't global.
+ * existing shadow root) are skipped, since those aren't global, and so is the `<style>` that imports
+ * the linked sheets of an earlier render (T-032): its lines are for the document alone.
  * @param {import('node-html-parser').HTMLElement} root
  * @return {{ node: import('node-html-parser').HTMLElement, html: string }[]}
  */
 function collectGlobalStyles(root) {
   return root
     .querySelectorAll(GLOBAL_STYLE_SELECTOR)
-    .filter((node) => !hasAncestorTag(node, "template"))
+    .filter(
+      (node) =>
+        !node.hasAttribute(STYLE_LINK_LOADER_ATTRIBUTE) &&
+        !hasAncestorTag(node, "template"),
+    )
     .map((node) => ({ node, html: node.toString() }));
 }
 
@@ -318,6 +430,10 @@ function isEmptyTemplate(markup) {
  * @property {(instanceKey: string, tag: string, node: import('node-html-parser').HTMLElement) => void} [onPendingProperties] -
  *   called for each instance whose provider result is not in `providedProperties` yet; the fixpoint
  *   fetches those (in parallel) between passes.
+ * @property {{ path: string } | undefined} styleLinks - the normalized `styleLinks` option when
+ *   link mode applies to this document (T-032); `undefined` renders every style inline.
+ * @property {Set<string> | undefined} linkedSheets - the URLs of the sheets this pass linked, in
+ *   document order, for the import lines in the `<head>`.
  */
 
 /**
@@ -436,9 +552,27 @@ function transformNode(node, context) {
           // Injected ComponentConfig styles sit between adopted globals and the component's own
           // styles (more specific than globals, overridable by the component), under the
           // renderer-owned `TAGNAME-SSR{index}` id-space (T-021).
-          const styleTags =
-            ownStyleTags(injectedEntries, `${idBase}-SSR`) +
-            ownStyleTags(styleEntries, idBase);
+          // In link mode (T-032) a style that is the class's own becomes a `<link>` to one shared
+          // sheet instead of a copy of its text; everything else about the root stays as it is.
+          const styleTags = context.styleLinks
+            ? linkedStyleTags(
+                injectedEntries,
+                `${idBase}-SSR`,
+                injectedStyleSheets(entry),
+                tag,
+                true,
+                context,
+              ) +
+              linkedStyleTags(
+                styleEntries,
+                idBase,
+                linkableClassSheets(Constructor),
+                tag,
+                false,
+                context,
+              )
+            : ownStyleTags(injectedEntries, `${idBase}-SSR`) +
+              ownStyleTags(styleEntries, idBase);
           const shadowFragment = parse(
             `<template shadowrootmode="open">${adopted}${styleTags}${markup}</template>`,
             PARSE_OPTIONS,
@@ -733,9 +867,11 @@ function adoptDocumentLang(root) {
  *   onError?: (tag: string, error: Error) => void,
  *   providedProperties?: Map<string, object | symbol>,
  *   onPendingProperties?: (instanceKey: string, tag: string, node: import('node-html-parser').HTMLElement) => void,
+ *   styleLinks?: { path: string },
  * }} options - `resolved` maps tags to their entries; `onUnresolved` reports misses;
  *   `onError` records render errors (T-020); `providedProperties`/`onPendingProperties` carry the
- *   property-provider state across passes (T-009).
+ *   property-provider state across passes (T-009); `styleLinks` is the normalized link-mode
+ *   option (T-032).
  * @return {string}
  */
 function runTransform(
@@ -747,14 +883,20 @@ function runTransform(
     onError,
     providedProperties,
     onPendingProperties,
+    styleLinks,
   },
 ) {
   const root = parse(html, PARSE_OPTIONS);
   adoptDocumentLang(root);
+  // Link mode (T-032) needs a `<head>` to put the import lines into — they are what makes every
+  // engine wait for the sheets before the first paint. Input without one (a fragment) keeps its
+  // styles inline.
+  const head = styleLinks ? root.querySelector("head") : null;
   // Collect global styles up front, before any generated shadow templates are spliced in, so we
   // only ever adopt the input document's own stylesheets.
   const globalStyles = collectGlobalStyles(root);
   const stateMap = {};
+  const linkedSheets = head ? new Set() : undefined;
   transformNode(root, {
     resolved,
     globalStyles,
@@ -767,10 +909,15 @@ function runTransform(
     keyCounter: { n: 0 },
     providedProperties,
     onPendingProperties,
+    styleLinks: head ? styleLinks : undefined,
+    linkedSheets,
   });
   if (serializeState && Object.keys(stateMap).length > 0) {
     appendStateScript(root, stateMap);
   }
+  // Every pass renders from the original input, so the lines never reach a later pass — they
+  // are only in what the converged pass returns.
+  if (head && linkedSheets.size > 0) appendStyleLinkLoader(head, linkedSheets);
   return root.toString();
 }
 
@@ -813,7 +960,8 @@ function runTransform(
 
 /**
  * The uniform shape the transform renders against, normalized from whatever a source yielded.
- * @typedef {{ Constructor: CustomElementConstructor, injected?: {index: number, css: string}[], adoptGlobalStyles?: boolean | string | string[], loading?: string }} ResolvedEntry
+ * `injectedSheets` is filled on first use in link mode (T-032): the injected styles as sheets.
+ * @typedef {{ Constructor: CustomElementConstructor, injected?: {index: number, css: string}[], injectedSheets?: (import("./style-links.js").LinkableSheet | undefined)[], adoptGlobalStyles?: boolean | string | string[], loading?: string }} ResolvedEntry
  */
 
 /**
@@ -1111,6 +1259,17 @@ function composeSources(sources) {
  * `post` transform. Unlike per-component errors, a throwing transform fails the render loudly —
  * broken page-level glue means broken output, and callers have a fallback path for exactly that.
  *
+ * `styleLinks` turns on **link mode** (T-032): a shadow component's styles by reference instead
+ * of once per instance. Each shadow root then carries `<link id="TAGNAME{index}" rel="stylesheet">`
+ * to one sheet per class where it would carry the style text, and the `<head>` gets one `<style>`
+ * with an `@import url("…") not all;` line per linked sheet — the condition never matches, so the
+ * rules stay out of the document, but every engine loads the sheet before the first paint. The
+ * URL is `<path><tag>.<index>.<hash>.css`; something has to answer it: the request-path adapters
+ * do, and {@link styleSheetResponse} does for a caller of `renderToString`. An instance whose
+ * styles differ from those of its class keeps its inline `<style>`, and so does everything in an
+ * input without a `<head>` (a fragment). Light-DOM components are not affected — their styles
+ * are in the page once already.
+ *
  * @param {string} html - an HTML document or fragment (e.g. a framework's rendered response)
  * @param {{
  *   resolve?: Catalog | ((tag: string) => *) | Array<Catalog | ((tag: string) => *)>,
@@ -1121,6 +1280,7 @@ function composeSources(sources) {
  *   transforms?: { pre?: PageTransform | PageTransform[], post?: PageTransform | PageTransform[] },
  *   properties?: PropertyProvider,
  *   context?: *,
+ *   styleLinks?: import("./style-links.js").StyleLinks,
  * }} [options]
  *   `resolve` is a {@link Catalog} (a `{ tag: Class }` / `import.meta.glob()` map, eager classes,
  *   lazy loaders and {@link ComponentConfig} objects auto-detected) or a `(tag) => …` resolver
@@ -1135,7 +1295,8 @@ function composeSources(sources) {
  *   `serializeState` (default `false`) opts into client state transport. `transforms` is the
  *   page-level pre/post pipeline described above. `properties` is the per-instance
  *   {@link PropertyProvider} described above; `context` is the opaque per-render value handed to
- *   each of its calls.
+ *   each of its calls. `styleLinks` (default off) is link mode as described above: `true` links
+ *   the sheets under `/_element-styles/`, `{ path }` names another URL path.
  * @return {Promise<string>} the HTML with custom elements pre-rendered
  */
 export async function renderToString(
@@ -1149,11 +1310,13 @@ export async function renderToString(
     transforms,
     properties,
     context,
+    styleLinks,
   } = {},
 ) {
   setSerializeStateConfig(serializeState);
   // Validated up front: a transforms/properties config mistake must fail immediately, not mid-render.
   const { pre, post } = normalizeTransforms(transforms);
+  const styleLinkOptions = normalizeStyleLinks(styleLinks);
   if (properties != null && typeof properties !== "function")
     throw new TypeError(
       "[element-js-ssr-renderer] `properties` must be a provider function " +
@@ -1232,6 +1395,7 @@ export async function renderToString(
                 pendingProperties.set(instanceKey, { tag, node });
             }
           : undefined,
+        styleLinks: styleLinkOptions,
       });
 
       const fresh = [...misses].filter((tag) => !attempted.has(tag));
@@ -1307,4 +1471,109 @@ export async function renderToString(
     // this page's language either way.
     if (documentElement) documentElement.lang = previousLang;
   }
+}
+
+/**
+ * The default report when a sheet cannot be built for a request (T-032). Not dev-only, for the
+ * reason the other failure reports are not: the request goes unanswered, and a log line is the
+ * only trace of why.
+ * @param {string} tag
+ * @param {Error} error
+ */
+function defaultStyleSheetErrorReport(tag, error) {
+  console.error(
+    `[element-js-ssr-renderer] the style sheet of <${tag}> could not be built — the request ` +
+      `for it is left unanswered, so the element stays without these styles.`,
+    error,
+  );
+}
+
+/**
+ * Answer the request for a sheet that link mode put into a page (T-032): the other half of the
+ * `styleLinks` option, for whoever serves the pages. Hand it the request's URL (or just its
+ * pathname) and the options the pages are rendered with; it returns the `Response` for a sheet
+ * URL and `undefined` for everything else, so it sits in front of whatever else answers requests:
+ *
+ * ```js
+ * const options = { resolve: catalog, styleLinks: true };
+ *
+ * export default {
+ *   async fetch(request) {
+ *     const sheet = await styleSheetResponse(request.url, options);
+ *     if (sheet) return sheet;
+ *     return new Response(await renderToString(await page(request), options), {
+ *       headers: { "content-type": "text/html; charset=utf-8" },
+ *     });
+ *   },
+ * };
+ * ```
+ *
+ * It keeps no state between a render and the request for its sheets: the URL names the tag and
+ * the style's index, the tag is resolved through `resolve` like during a render, and the sheet is
+ * built from the class. So the request can land on a process or isolate that never rendered the
+ * page. The hash in the URL decides how the response may be cached — a year, immutable, when it
+ * is the hash of the text that is served; `no-cache` when it is not (a page rendered by another
+ * deployment), where the current text is still served instead of a 404.
+ *
+ * `undefined` is also the answer for a sheet URL nothing can be served for: a tag no source
+ * resolves or that `exclude` names, an index the class has no style at, or a sheet that fails to
+ * build (reported through `onError`, by default a `console.error`). The adapters for request-time
+ * frameworks (`./node`, `./astro`, `./sveltekit`, `./nuxt`) call this for you.
+ *
+ * @param {string | URL} url - the request's URL, or its pathname
+ * @param {{
+ *   resolve?: Catalog | ((tag: string) => *) | Array<Catalog | ((tag: string) => *)>,
+ *   exclude?: string[] | ((tag: string) => boolean),
+ *   onError?: (tag: string, error: Error) => void,
+ *   styleLinks?: import("./style-links.js").StyleLinks,
+ *   [option: string]: unknown,
+ * }} [options] - the options the pages are rendered with; everything but these four is ignored,
+ *   so the same object can go to `renderToString` and here
+ * @return {Promise<Response | undefined>}
+ */
+export async function styleSheetResponse(
+  url,
+  { resolve, exclude, onError, styleLinks } = {},
+) {
+  const styleLinkOptions = normalizeStyleLinks(styleLinks);
+  if (!styleLinkOptions) return undefined;
+  let pathname;
+  try {
+    pathname = new URL(String(url), "http://localhost").pathname;
+  } catch {
+    return undefined;
+  }
+  const request = parseStyleLinkPath(pathname, styleLinkOptions.path);
+  if (!request) return undefined;
+  const { tag, injected, index, hash } = request;
+  // An excluded tag is never resolved or imported on the server (T-023) — not for a sheet either.
+  if (toExcludeFilter(exclude)(tag)) return undefined;
+
+  const sources =
+    resolve == null ? [] : Array.isArray(resolve) ? resolve : [resolve];
+  let sheet;
+  try {
+    const entry = await toResolvedEntry(
+      await composeSources(sources)(tag),
+      tag,
+    );
+    if (!entry) return undefined;
+    sheet = (
+      injected
+        ? injectedStyleSheets(entry)
+        : classStyleSheets(entry.Constructor)
+    )[index];
+  } catch (error) {
+    (onError ?? defaultStyleSheetErrorReport)(tag, error);
+    return undefined;
+  }
+  if (!sheet) return undefined;
+
+  return new Response(sheet.css, {
+    headers: {
+      "content-type": "text/css; charset=utf-8",
+      "cache-control":
+        sheet.hash === hash ? IMMUTABLE_CACHE_CONTROL : MISMATCH_CACHE_CONTROL,
+    },
+  });
 }

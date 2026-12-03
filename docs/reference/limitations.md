@@ -32,6 +32,30 @@
 - **Light-DOM introspection is read-only.** The children/query surface hands the template parsed-HTML nodes —
   a close but not identical Element API, sufficient for the read-only introspection templates do, not for
   mutation or layout measurement.
+- **Shadow styles are per instance.** Every instance of a shadow component carries its styles in its own
+  shadow root — by default as text. [Link mode](/concepts/styles#link-mode) replaces the text with a `<link>`
+  to one sheet per class; [Style handling](/concepts/styles#what-a-page-pays-per-instance) has the numbers.
+  Link mode has caveats of its own:
+  - **It needs a server that answers the sheet URLs.** Prerendered pages keep inline styles in Astro and
+    Nuxt, SvelteKit's prerender writes the sheets as files, and the build-time adapters (Vite, Eleventy)
+    reject the option until they write the files too.
+  - **The first paint relies on behaviour browsers show, not on a specification.** Chrome and Safari hold
+    the first paint for a `<link>` inside a declarative shadow root; Firefox does not, and is covered by the
+    import line in the `<head>` — browsers fetch an `@import` whose media condition never matches and hold
+    the paint for it. Checked in Chrome 157, Safari 27 and Firefox 162: no unstyled frame, one request per
+    sheet.
+  - **element-js 1.3.x adopts a component's sheets on the first render as well**, also into a declarative
+    shadow root. The rules of a hydrated instance then exist twice — from the markup and from the adopted
+    sheets. The result is the same, and it holds for inline styles too
+    ([element-js#205](https://github.com/webtides/element-js/issues/205)). In link mode element-js also
+    copies the import `<style>` into a constructed sheet, where `@import` is not allowed: the copy stays
+    empty and Chrome logs one console warning per page.
+  - **Only component styles are linked.** A global inline `<style>` that shadow components adopt is still
+    copied into every shadow root as text.
+  - **Relative `url(…)` in a component's CSS** resolves against the sheet's URL in link mode and against the
+    page's URL inline. Absolute paths behave the same in both.
+  - **No nonce option.** Under a `style-src` policy with nonces, add the nonce to
+    `<style data-ejs-style-links>` in a [`post` transform](/api/#transforms).
 - **Progressive-hydration triggers, v1 scope.** The [autoloader](/progressive-hydration) evaluates the four
   base triggers (`onIdle`, `onVisible`, `onDelay(ms)`, `onMedia(query)`); `&&` / `||` combinators and
   `hydrate:onInteraction` with event replay are deliberately out of scope for now. Unknown trigger values

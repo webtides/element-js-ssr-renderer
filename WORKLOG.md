@@ -21,6 +21,22 @@ Append-only log of significant project changes. **Newest entries at the top.**
 
 ---
 
+## 2026-12-03 — Link mode: shadow styles by reference (T-032, issue #15)
+
+**Tasks:** T-031, T-032.1, T-032.2, T-032.3
+
+- GH issue #15: a server-rendered page carried a shadow component's styles once per instance. New opt-in `styleLinks` option (`true` | `{ path }`, default path `/_element-styles/`): every shadow root gets `<link id="TAGNAME{index}" rel="stylesheet">` to one sheet per class, and the `<head>` one `<style data-ejs-style-links>` with an `@import url("…") not all;` line per sheet. The condition never matches, so the sheets do not style the document, but every engine loads them before the first paint — that covers Firefox, which does not wait for a `<link>` in a declarative shadow root. Inline stays the default.
+- Renderer-only: no change in element-js, no new dependency, no minifier (maintainer decisions on 2026-12-03: the CSS is served as the component wrote it; core plus the request-time adapters first).
+- Sheets are stateless: URL `<path><tag>.<index>.<hash>.css` (`.ssr<index>.` for injected `ComponentConfig` styles), text read once per class from a reference instance (`new Constructor()`), hash = cyrb53 of the text (synchronous, because the render passes are). `styleSheetResponse(url, options)` answers from `resolve` alone — `immutable` on a matching hash, the current text with `no-cache` on a mismatch (deployment skew), `undefined` for everything else.
+- Conservative fallbacks, all to inline: an instance whose styles differ from its class, input without a `<head>`, a class whose reference instance cannot be built, prerendered pages in Astro and Nuxt. Light-DOM components and adopted global styles are untouched.
+- Adapters: `./node`, `./astro` and `./sveltekit` answer the sheet requests themselves; `./nuxt` got a second export `elementStyleSheets` for a Nitro route (`render:response` never sees those requests; a route handler returning `undefined` ends as a 204, so it answers an unknown sheet with a 404). `./vite` and `./eleventy` throw at setup when `styleLinks` is set — writing the sheets as files is T-032.4.
+- T-031: the suite now runs against element-js 1.3.1 (devDependency `^1.3.1`; lockfile entry edited by hand, peer range unchanged). 1.3.x adopts a component's sheets on the first render also into a declarative shadow root, so a hydrated instance has its rules twice — in both modes, tracked upstream as webtides/element-js#205. In link mode element-js' copy of the import `<style>` stays empty and costs one Chrome console warning per page.
+- Lockfile check (see the trap in the 2026-11-17 entry): `npm ci`, `npm test` and `npm run docs:build` replayed in a `node:22` linux/amd64 container (npm 10.9.9) — lockfile in sync, 233 green, docs build clean.
+- +47 tests (suite at 233): `test/style-links.test.js` (26) and a "link mode" block per adapter; the TypeScript consumer fixture covers `styleSheetResponse`, `elementStyleSheets` and `StyleLinks`.
+- Verified beyond the suite: the four example apps with link mode switched on (Express; Astro 5 with `@astrojs/node`; SvelteKit 2 with adapter-node; Nuxt 3 / Nitro — the last three also with a prerendered page), and real browsers — Chrome 157, Firefox 162 and Safari 27 (iOS simulator), each with element-js 1.3.1 and 1.2.11: no unstyled frame with the sheet delayed by 300 ms, one request per sheet, identical computed styles before and after hydration, the same inner nodes afterwards (hydrated, not re-rendered).
+- Measured for the docs: fifty element-library buttons are 499 kB of HTML inline and 59 kB linked; gzipped 7.2 kB and 1.2 kB, plus the 8.9 kB sheet (2.0 kB gzipped) once. The transfer saving on a single page is small — the gain is the uncompressed HTML (server, caches, parser) and a sheet that is cached across pages.
+- Leftovers, documented under Limitations: the first paint relies on observed, unspecified browser behaviour; no nonce option for the import `<style>`; a relative `url(…)` resolves against the sheet's URL; global inline `<style>` blocks are still copied into every shadow root.
+
 ## 2026-11-17 — Release 0.4.1
 
 **Tasks:** T-030

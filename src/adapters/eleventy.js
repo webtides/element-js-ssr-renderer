@@ -70,6 +70,7 @@ import { renderToString } from "../render-to-string.js";
  *   serializeState?: boolean,
  *   transforms?: { pre?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[], post?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[] },
  *   properties?: import("../render-to-string.js").PropertyProvider,
+ *   styleLinks?: import("../style-links.js").StyleLinks,
  * }} [options]
  * @return {(this: { page?: { outputPath?: string | false } }, content: string) => string | Promise<string>}
  *   an Eleventy transform — pass it to `eleventyConfig.addTransform(name, fn)`
@@ -82,7 +83,17 @@ export function elementSSR({
   serializeState = false,
   transforms,
   properties,
+  styleLinks,
 } = {}) {
+  // Link mode (T-032) needs something that answers the sheet URLs. At build time that means
+  // writing the sheets as files, which this adapter does not do yet (T-032.4) — and output that
+  // links to sheets nobody serves is worse than a clear error.
+  if (styleLinks != null && styleLinks !== false)
+    throw new Error(
+      "[element-js-ssr-renderer] `styleLinks` is not supported by the Eleventy transform yet: " +
+        "it builds static files, and the linked style sheets would have to be written as files " +
+        "too. Leave the option out to keep the styles inline.",
+    );
   const options = {
     resolve,
     exclude,

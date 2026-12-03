@@ -72,3 +72,63 @@ describe("property provider context (sveltekit)", () => {
     expect(provider.mock.calls[0][0].context).toBe(event);
   });
 });
+
+/** A full document — link mode needs a `<head>` for its import lines. */
+const documentWith = (body) =>
+  `<!doctype html><html><head><title>t</title></head><body>${body}</body></html>`;
+
+describe("link mode (sveltekit)", () => {
+  const options = { resolve: { "el-button": Button }, styleLinks: true };
+  /** A RequestEvent for a request to `pathname`, as far as the hook reads it. */
+  const eventFor = (pathname) => ({
+    url: new URL(`https://example.com${pathname}`),
+    request: new Request(`https://example.com${pathname}`),
+  });
+
+  it("links the styles of a page and answers the request for the sheet itself", async () => {
+    const handle = elementSSR(options);
+    const html = await handle({
+      event: eventFor("/"),
+      resolve: resolveWithChunks(documentWith("<el-button>Save</el-button>")),
+    });
+    const href = html.match(
+      /<link id="EL-BUTTON0" rel="stylesheet" href="([^"]+)">/,
+    )[1];
+    expect(html).toContain(`@import url("${href}") not all;`);
+
+    const resolveEvent = vi.fn();
+    const sheet = await handle({
+      event: eventFor(href),
+      resolve: resolveEvent,
+    });
+    expect(resolveEvent).not.toHaveBeenCalled();
+    expect(sheet.headers.get("cache-control")).toContain("immutable");
+    expect(await sheet.text()).toBe(new Button()._styles[0]);
+  });
+
+  it("resolves the event for a sheet request it cannot answer", async () => {
+    const handle = elementSSR(options);
+    const notFound = new Response("not found", { status: 404 });
+    const response = await handle({
+      event: eventFor("/_element-styles/el-unknown.0.abc.css"),
+      resolve: () => notFound,
+    });
+    expect(response).toBe(notFound);
+  });
+
+  it("only answers GET and HEAD", async () => {
+    const handle = elementSSR(options);
+    const resolveEvent = vi.fn(() => new Response("", { status: 405 }));
+    const pathname = "/_element-styles/el-button.0.abc.css";
+    await handle({
+      event: {
+        url: new URL(`https://example.com${pathname}`),
+        request: new Request(`https://example.com${pathname}`, {
+          method: "POST",
+        }),
+      },
+      resolve: resolveEvent,
+    });
+    expect(resolveEvent).toHaveBeenCalledTimes(1);
+  });
+});

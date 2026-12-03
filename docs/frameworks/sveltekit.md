@@ -29,6 +29,23 @@ Svelte component `<style>` blocks are scoped, so they aren't picked up as global
 shadow components to adopt in `app.html` as plain CSS. See [Style handling](/concepts/styles).
 :::
 
+## Link mode
+
+With [`styleLinks`](/api/#stylelinks) each shadow root links to one sheet per component class instead of
+carrying the styles as text — and the `handle` hook answers the requests for those sheets itself:
+
+```js
+export const handle = elementSSR({
+  resolve: [{ "el-button": Button }, import.meta.glob("./components/*.js")],
+  styleLinks: true,
+});
+```
+
+Prerendered pages work as well: SvelteKit's prerender crawler follows the links and writes the sheets as
+files next to the pages. With `paths.base` configured, name the full path the browser requests:
+`styleLinks: { path: "/docs/_element-styles/" }`. See
+[Style handling → Link mode](/concepts/styles#link-mode) for what the page looks like.
+
 ## Runnable example
 
 A complete, runnable version lives in

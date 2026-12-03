@@ -24,6 +24,7 @@ renderToString(
     },
     properties?: PropertyProvider,
     context?: unknown,
+    styleLinks?: StyleLinks,
   },
 ): Promise<string>
 ```
@@ -39,6 +40,7 @@ renderToString(
 | `options.transforms`     | Page-level `pre`/`post` transform pipeline around the render. See [below](#transforms).                                                                                                                |
 | `options.properties`     | Async per-instance property provider — seed server-fetched properties before components render. See [below](#properties).                                                                              |
 | `options.context`        | Opaque per-render value handed to every `properties` call; the adapters set their framework's native request object. See [below](#properties).                                                         |
+| `options.styleLinks`     | Opt into link mode: a shadow component's styles as a `<link>` to one sheet per class instead of text in every instance. Defaults to off. See [below](#stylelinks).                                     |
 
 **Returns** a `Promise` of the HTML with every resolved custom element pre-rendered in place.
 
@@ -73,6 +75,68 @@ glob(
 | `options.pathToTag` | basename without extension (`./x/el-button.js` → `el-button`) | Derives a tag from each map key. Leaves already-tag keys untouched. |
 | `options.pick`      | the module's `default` export                                 | Selects the class from a resolved module.                           |
 
+## `styleSheetResponse(url, options?)`
+
+From `@webtides/element-js-ssr-renderer`. **Async.** Answers the request for one of the sheets
+[link mode](#stylelinks) links to — for a server that calls `renderToString` itself. The request-time
+adapters do this for you.
+
+```ts
+styleSheetResponse(
+  url: string | URL,
+  options?: {
+    resolve?: Catalog | ResolveFn | Array<Catalog | ResolveFn>,
+    exclude?: string[] | ((tag: string) => boolean),
+    onError?: (tag: string, error: Error) => void,
+    styleLinks?: StyleLinks,
+  },
+): Promise<Response | undefined>
+```
+
+| Param     | Description                                                                                                                                                 |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `url`     | The request's URL or pathname; a query string is ignored.                                                                                                   |
+| `options` | The options of the render — `resolve`, `exclude`, `onError` and `styleLinks` are read, everything else is ignored, so one options object serves both calls. |
+
+**Returns** a `Response` with the sheet, or `undefined` when the URL is not a sheet it can answer — let the
+request fall through to your own handling then.
+
+```js
+import "@webtides/element-js-ssr-renderer/dom-shim";
+import {
+  renderToString,
+  styleSheetResponse,
+} from "@webtides/element-js-ssr-renderer";
+import catalog from "./catalog.js";
+
+const options = { resolve: catalog, styleLinks: true };
+
+export default {
+  async fetch(request) {
+    const sheet = await styleSheetResponse(request.url, options);
+    if (sheet) return sheet;
+
+    const page = await renderPage(request); // your own rendering
+    return new Response(await renderToString(page, options), {
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  },
+};
+```
+
+- **Stateless.** The URL names the tag and the style's index; the sheet is built from the component's class,
+  resolved through the same `resolve`. The process that answers need not be the one that rendered the page.
+  Only the one component the URL names is loaded.
+- **Caching.** When the hash in the URL is the hash of the text that is served, the answer carries
+  `cache-control: public, max-age=31536000, immutable`. When it is not — a page rendered by another
+  deployment than the one answering — the current text is served with `cache-control: no-cache` instead of
+  a 404, so the page stays styled and nothing wrong is stored under that URL.
+- **`undefined`** for: link mode off, a path outside [`styleLinks.path`](#stylelinks) or one that is not a
+  sheet name, a tag that no source resolves or that is [excluded](#exclude), a style index the class does
+  not have, and a component whose module or constructor fails (reported through [`onError`](#onerror),
+  `console.error` by default).
+- The request method is not its business — call it for `GET` and `HEAD` requests.
+
 ## `elementSSR(options?)`
 
 A framework adapter that does the HTML plumbing for you, over `renderToString`. Three variants, all
@@ -101,6 +165,7 @@ options?: {
     post?: PageTransform | PageTransform[],
   },
   properties?: PropertyProvider,
+  styleLinks?: StyleLinks, // not in the Vite and Eleventy adapters yet
 }
 ```
 
@@ -112,6 +177,18 @@ object for you (see the [table under `properties`](#properties)).
   [Nuxt](/frameworks/nuxt).
 - **SvelteKit** — returns a `handle` hook that buffers `transformPageChunk` and transforms the whole document
   on the final chunk. See [SvelteKit](/frameworks/sveltekit).
+
+With [`styleLinks`](#stylelinks) the Astro, SvelteKit and Node adapters also answer the requests for the
+linked sheets. Nitro's `render:response` hook never sees those requests, so the Nuxt adapter has a second
+function for them:
+
+```ts
+// from @webtides/element-js-ssr-renderer/nuxt
+elementStyleSheets(options?): (event: H3Event) => Promise<Response | undefined>
+```
+
+It takes the same options and returns a Nitro route handler — register it for the style link path, see
+[Nuxt](/frameworks/nuxt#link-mode). For a sheet URL it cannot answer it returns a `404` response.
 
 ## Types
 
@@ -379,6 +456,59 @@ Two guarantees, both deliberate:
   forgotten `return`) fails the whole render: broken page-level glue means broken output, and callers have
   a fallback path for exactly that case. A typo'd key (`posts`) throws instead of silently doing nothing.
 
+### `styleLinks`
+
+```ts
+type StyleLinks = boolean | { path?: string };
+
+styleLinks?: StyleLinks;
+```
+
+Opt into **link mode**. By default every instance of a shadow component carries the full text of its
+styles; with `styleLinks` each shadow root carries a `<link rel="stylesheet">` to one sheet per class, and
+the `<head>` gets one `<style data-ejs-style-links>` that makes the browser load those sheets before the
+first paint. See [Style handling → Link mode](/concepts/styles#link-mode) for the markup and for what a page
+pays in either mode.
+
+```js
+await renderToString(html, { resolve: catalog, styleLinks: true });
+```
+
+| Value               | Effect                                                                                                    |
+| ------------------- | --------------------------------------------------------------------------------------------------------- |
+| `false`, omitted    | Styles stay inline (the default).                                                                         |
+| `true`              | Sheets are linked under `/_element-styles/`.                                                              |
+| `{ path: "/css/" }` | Sheets are linked under that path — the full URL path the browser requests, including an app's base path. |
+
+`path` starts with `/` and holds only letters, digits and `-` `.` `_` `~` `/`; a missing trailing slash is
+added. Anything else — a typo'd key, a string instead of the object — throws a `TypeError` when the option
+is read, not a page without styles later.
+
+Something has to answer the linked URLs:
+
+| You use                   | The sheets are answered by                                                                         |
+| ------------------------- | -------------------------------------------------------------------------------------------------- |
+| `./node`                  | the middleware itself                                                                              |
+| `./astro`                 | the middleware itself; prerendered pages keep inline styles                                        |
+| `./sveltekit`             | the `handle` hook itself; for prerendered pages SvelteKit's crawler writes the sheets as files     |
+| `./nuxt`                  | [`elementStyleSheets`](#elementssr-options) on a Nitro route; prerendered pages keep inline styles |
+| `./vite`, `./eleventy`    | not supported yet — the adapter throws at setup when `styleLinks` is set                           |
+| `renderToString` directly | [`styleSheetResponse`](#stylesheetresponse-url-options)                                            |
+
+Link mode is conservative — whatever it cannot link stays inline, so the rules an instance gets and their
+order never change:
+
+- A sheet is what a class's styles are **without attributes or properties**. An instance whose styles differ
+  keeps its inline `<style>`.
+- Input without a `<head>` (a fragment) is rendered inline as a whole.
+- Light-DOM components and adopted global styles are not touched.
+- Styles injected through a [`ComponentConfig`](#componentconfig) are linked too, under the renderer's
+  `TAGNAME-SSR{index}` ids.
+
+The CSS is served as the component wrote it — no minifying, no rewriting. One consequence: a relative
+`url(…)` in a component's CSS resolves against the sheet's URL in link mode and against the page's URL
+inline. See [Limitations](/reference/limitations) for the remaining caveats.
+
 ## `lockdownFetch(options?)`
 
 ```ts
@@ -464,11 +594,11 @@ The subpath also exports the `Loading` type for typed `static loading` declarati
 
 | Import                                         | Exports                                                                  |
 | ---------------------------------------------- | ------------------------------------------------------------------------ |
-| `@webtides/element-js-ssr-renderer`            | `renderToString`, `glob`                                                 |
+| `@webtides/element-js-ssr-renderer`            | `renderToString`, `styleSheetResponse`, `glob`                           |
 | `@webtides/element-js-ssr-renderer/autoloader` | `autoload`, `Loading` type (client-side, zero dependencies)              |
 | `@webtides/element-js-ssr-renderer/dom-shim`   | DOM globals shim (side-effect import); `lockdownFetch`                   |
 | `@webtides/element-js-ssr-renderer/astro`      | `elementSSR` (Astro middleware)                                          |
-| `@webtides/element-js-ssr-renderer/nuxt`       | `elementSSR` (Nitro `render:response` handler)                           |
+| `@webtides/element-js-ssr-renderer/nuxt`       | `elementSSR` (Nitro `render:response` handler), `elementStyleSheets`     |
 | `@webtides/element-js-ssr-renderer/sveltekit`  | `elementSSR` (SvelteKit `handle` hook)                                   |
 | `@webtides/element-js-ssr-renderer/node`       | `elementSSR` (Node `(req, res, next)` middleware)                        |
 | `@webtides/element-js-ssr-renderer/vite`       | `elementSSR` (Vite plugin, `transformIndexHtml`)                         |
@@ -476,7 +606,7 @@ The subpath also exports the `Loading` type for typed `static loading` declarati
 | `@webtides/element-js-ssr-renderer/generate`   | `buildCatalog`, `catalogEntriesFromDirectory`, … (build-time, Node-only) |
 
 Every subpath ships TypeScript declarations. The main entry additionally exports the `Catalog`,
-`ComponentConfig`, `PropertyProvider`, `PageTransform` and `PageTransformContext` types.
+`ComponentConfig`, `PropertyProvider`, `PageTransform`, `PageTransformContext` and `StyleLinks` types.
 
 ## `element-js-ssr-renderer` CLI
 

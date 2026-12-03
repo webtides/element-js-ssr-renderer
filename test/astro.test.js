@@ -69,3 +69,73 @@ describe("property provider context (astro)", () => {
     expect(provider.mock.calls[0][0].context).toBe(apiContext);
   });
 });
+
+/** A full document — link mode needs a `<head>` for its import lines. */
+const documentWith = (body) =>
+  `<!doctype html><html><head><title>t</title></head><body>${body}</body></html>`;
+
+describe("link mode (astro)", () => {
+  const options = { resolve: { "el-button": Button }, styleLinks: true };
+  /** An APIContext for a request to `pathname`, as far as the middleware reads it. */
+  const contextFor = (pathname, extra = {}) => ({
+    url: new URL(`https://example.com${pathname}`),
+    request: new Request(`https://example.com${pathname}`),
+    ...extra,
+  });
+
+  it("links the styles of a page and answers the request for the sheet itself", async () => {
+    const onRequest = elementSSR(options);
+    const page = await onRequest(
+      contextFor("/"),
+      htmlNext(documentWith("<el-button>Save</el-button>")),
+    );
+    const html = await page.text();
+    const href = html.match(
+      /<link id="EL-BUTTON0" rel="stylesheet" href="([^"]+)">/,
+    )[1];
+    expect(html).toContain(`@import url("${href}") not all;`);
+
+    const next = vi.fn();
+    const sheet = await onRequest(contextFor(href), next);
+    expect(next).not.toHaveBeenCalled();
+    expect(sheet.headers.get("content-type")).toBe("text/css; charset=utf-8");
+    expect(sheet.headers.get("cache-control")).toContain("immutable");
+    expect(await sheet.text()).toBe(new Button()._styles[0]);
+  });
+
+  it("hands a sheet request it cannot answer on to the next handler", async () => {
+    const onRequest = elementSSR(options);
+    const notFound = new Response("not found", { status: 404 });
+    const response = await onRequest(
+      contextFor("/_element-styles/el-unknown.0.abc.css"),
+      () => Promise.resolve(notFound),
+    );
+    expect(response.status).toBe(404);
+  });
+
+  it("does not answer sheet URLs while link mode is off", async () => {
+    const onRequest = elementSSR({ resolve: { "el-button": Button } });
+    const next = vi.fn(() =>
+      Promise.resolve(new Response("", { status: 404 })),
+    );
+    await onRequest(contextFor("/_element-styles/el-button.0.abc.css"), next);
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the styles of a prerendered page inline", async () => {
+    const onRequest = elementSSR(options);
+    const page = await onRequest(
+      contextFor("/", { isPrerendered: true }),
+      htmlNext(documentWith("<el-button>Save</el-button>")),
+    );
+    const html = await page.text();
+    expect(html).toContain('<style id="EL-BUTTON0">');
+    expect(html).not.toContain("<link");
+  });
+
+  it("rejects a malformed styleLinks option at setup", () => {
+    expect(() => elementSSR({ styleLinks: { path: "no-slash" } })).toThrow(
+      /`styleLinks.path` must be a URL path/,
+    );
+  });
+});

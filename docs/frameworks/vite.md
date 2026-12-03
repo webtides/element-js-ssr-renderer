@@ -33,6 +33,12 @@ into an empty `<div id="app">` at runtime) has nothing in the document to transf
 **multi-page / static-HTML (MPA)** sites where the elements appear as tags in your `.html` files.
 :::
 
+::: info `styleLinks` is not supported yet
+[Link mode](/api/#stylelinks) needs something that answers the URLs of the linked sheets, and a build
+writes files instead. Until the plugin writes the sheets as files too, it throws at setup when `styleLinks`
+is set; leave the option out and the styles stay inline.
+:::
+
 ## Resolving your own components
 
 `elementSSR` takes the same `resolve` sources as every other adapter (see

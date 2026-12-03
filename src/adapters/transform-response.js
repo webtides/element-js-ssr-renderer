@@ -20,6 +20,7 @@ import { renderToString } from "../render-to-string.js";
  *   transforms?: { pre?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[], post?: import("../render-to-string.js").PageTransform | import("../render-to-string.js").PageTransform[] },
  *   properties?: import("../render-to-string.js").PropertyProvider,
  *   context?: *,
+ *   styleLinks?: import("../style-links.js").StyleLinks,
  * }} [options] - forwarded to {@link renderToString}; the calling adapter sets `context` to its
  *   framework's native per-request object for the `properties` provider
  * @return {Promise<Response>} the original response if non-HTML, else a new one with the same

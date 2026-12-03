@@ -61,3 +61,15 @@ describe("property provider context (eleventy)", () => {
     expect(provider.mock.calls[0][0].context).toBe(page);
   });
 });
+
+describe("link mode (eleventy)", () => {
+  it("rejects styleLinks with a clear error — nothing would serve the sheets of a static build", () => {
+    expect(() => elementSSR({ styleLinks: { path: "/styles/" } })).toThrow(
+      /`styleLinks` is not supported by the Eleventy transform yet/,
+    );
+  });
+
+  it("accepts the option switched off", () => {
+    expect(() => elementSSR({ styleLinks: false })).not.toThrow();
+  });
+});

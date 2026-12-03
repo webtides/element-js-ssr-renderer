@@ -117,3 +117,15 @@ describe("property provider context (vite)", () => {
     expect(provider.mock.calls[0][0].context).toBe(viteContext);
   });
 });
+
+describe("link mode (vite)", () => {
+  it("rejects styleLinks with a clear error — nothing would serve the sheets of a static build", () => {
+    expect(() => elementSSR({ styleLinks: true })).toThrow(
+      /`styleLinks` is not supported by the Vite plugin yet/,
+    );
+  });
+
+  it("accepts the option switched off", () => {
+    expect(() => elementSSR({ styleLinks: false })).not.toThrow();
+  });
+});
